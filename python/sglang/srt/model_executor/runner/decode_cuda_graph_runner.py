@@ -29,6 +29,7 @@ import contextlib
 import dataclasses
 import inspect
 import logging
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
@@ -640,8 +641,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS: a pre-planned replay skips copying input_ids and
         # positions again when the full load_batch copied them (_restage_is_redundant)
-        self._restage_skip = envs.SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS.get()
-        self._batched_small_copy = envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get()
+        _cuda_graph_opts = (
+            str(self.device).startswith("cuda")
+            and os.environ.get("SGLANG_DISABLE_DFLASH_SM120_OPTS", "0") != "1"
+        )
+        self._restage_skip = (
+            envs.SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS.get() or _cuda_graph_opts
+        )
+        self._batched_small_copy = (
+            envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get() or _cuda_graph_opts
+        )
         self._staged_inputs: Optional[tuple] = None
         # The DSpark draft runner's prep has no host-fed plan, so the guard above does
         # not apply where its backend says so.

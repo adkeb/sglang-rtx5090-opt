@@ -495,6 +495,12 @@ class QSAIndexer(MultiPlatformOp):
                     chunk_starts,
                     row_ends[chunk_slice],
                     max_row_keys,
+                    min_scored_len=(
+                        self.block_topk
+                        if self.block_topk == 512
+                        and not is_batch_invariant_mode_enabled()
+                        else 0
+                    ),
                 )
                 block_indices = qsa_fast_topk(
                     logits,
@@ -778,6 +784,14 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
+            )
+
+        if getattr(indexer_metadata, "dense_prefill_shortcut", False):
+            # All rows fit within token_topk + compress_ratio - 1; compressed
+            # keys & pending ring are already updated above, and attention runs
+            # exact dense causal SDPA without materializing topk_indices.
+            return torch.empty(
+                (num_valid_tokens, 0), dtype=torch.int32, device=q.device
             )
 
         compressed_keys, row_starts, row_ends, sequence_lengths = (

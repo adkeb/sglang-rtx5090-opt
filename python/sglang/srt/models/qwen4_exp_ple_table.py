@@ -38,6 +38,7 @@ import logging
 import os
 import re
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Sequence
 
@@ -59,7 +60,9 @@ _CUDA_DEV_ATTR_PAGEABLE_MEMORY_ACCESS = 88
 _CUDA_DEV_ATTR_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES = 100
 _MADV_RANDOM = 1
 _MADV_DONTNEED = 4
+_MADV_HUGEPAGE = 14
 _PAGE_SHIFT = 12
+_MIN_HUGEPAGE_COVERAGE = 0.9
 # One MADV_DONTNEED call takes mmap_lock for its whole range; over the full
 # 47.7 GiB table that is ~3.5 s during which every fault in the process --
 # including the ones the gather kernel takes -- stalls. Trim in slices.
@@ -247,6 +250,9 @@ def allocate_ple_host_table(
         )
     if backend == "pinned":
         if torch.version.cuda is not None:
+            table = _pinned_hugepage_table(shape, dtype)
+            if table is not None:
+                return table
             return _alloc_cuda_host_table(tuple(shape), dtype)
         return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
 
@@ -502,6 +508,115 @@ def _alloc_cuda_host_table(shape: tuple, dtype: torch.dtype) -> torch.Tensor:
         free=lambda ptr: cudart.cudaFreeHost(ctypes.c_void_p(ptr)),
     )
 
+
+
+def _hugepage_pmd_size() -> Optional[int]:
+    try:
+        with open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size") as f:
+            size = int(f.read().strip())
+            if size > 0 and (size & (size - 1)) == 0:
+                return size
+    except OSError:
+        pass
+    try:
+        page_size = os.sysconf("SC_PAGESIZE")
+    except (OSError, ValueError):
+        return None
+    if page_size == 4096:
+        return 2 << 20
+    if page_size == 65536:
+        return 512 << 20
+    return None
+
+
+def _pinned_hugepage_table(
+    shape: Sequence[int], dtype: torch.dtype
+) -> Optional[torch.Tensor]:
+    """A page-locked, huge-page-backed host tensor of ``shape``/``dtype``; None (with a warning)
+    when the mapping, the advice or the registration fails, so the caller takes cudaHostAlloc."""
+    import mmap
+
+    align = _hugepage_pmd_size()
+    if align is None:
+        return None
+    numel = 1
+    for d in shape:
+        numel *= int(d)
+    nbytes = numel * torch.empty(0, dtype=dtype).element_size()
+    if nbytes < align:
+        return None
+    try:
+        mapping = mmap.mmap(
+            -1, nbytes + align, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+        )
+        raw = (ctypes.c_char * (nbytes + align)).from_buffer(mapping)
+        base = ctypes.addressof(raw)
+        offset = -base % align
+        if not _madvise(base + offset, nbytes, _MADV_HUGEPAGE):
+            raise OSError("madvise(MADV_HUGEPAGE) failed")
+        storage = torch.frombuffer(raw, dtype=torch.uint8, count=nbytes, offset=offset)
+        cudart = torch.cuda.cudart()
+        rc = int(cudart.cudaHostRegister(base + offset, nbytes, 0))
+        if rc != 0:
+            _clear_cuda_last_error()
+            raise OSError(f"cudaHostRegister returned {rc}")
+    except Exception as exc:  # noqa: BLE001 - fall back to cudaHostAlloc
+        logger.warning(
+            "PLE table: huge-page mapping failed, using cudaHostAlloc (%s)",
+            exc,
+        )
+        return None
+    table = storage.view(dtype).view(*[int(d) for d in shape])
+    table._sglang_ple_mapping = (mapping, raw)
+    weakref.finalize(raw, cudart.cudaHostUnregister, base + offset).atexit = False
+    covered = _huge_page_bytes(base + offset, nbytes)
+    coverable = nbytes // align * align
+    if covered is not None and covered < _MIN_HUGEPAGE_COVERAGE * coverable:
+        logger.warning(
+            "PLE table: only %.0f%% of the %.1f GiB table is on transparent huge pages "
+            "(pmd=%d MiB), so its gather may be translation-bound",
+            100 * covered / nbytes,
+            nbytes / 2**30,
+            align >> 20,
+        )
+    else:
+        logger.info(
+            "PLE table: on transparent huge pages, page-locked (%.1f GiB, %s, pmd=%d MiB, %s%%)",
+            nbytes / 2**30,
+            dtype,
+            align >> 20,
+            "?" if covered is None else f"{100 * covered / nbytes:.0f}",
+        )
+    return table
+
+
+def _clear_cuda_last_error() -> None:
+    try:
+        with open("/proc/self/maps") as f:
+            paths = sorted({ln.split()[-1] for ln in f if "libcudart.so" in ln})
+    except OSError:
+        paths = []
+    for path in paths:
+        try:
+            ctypes.CDLL(path).cudaGetLastError()
+        except (OSError, AttributeError):
+            continue
+
+
+def _huge_page_bytes(start: int, length: int) -> Optional[int]:
+    end, total, inside = start + length, 0, False
+    try:
+        with open("/proc/self/smaps") as f:
+            for line in f:
+                head = line.split(maxsplit=1)[0]
+                if not head.endswith(":"):
+                    lo, hi = (int(x, 16) for x in head.split("-"))
+                    inside = lo < end and hi > start
+                elif inside and head == "AnonHugePages:":
+                    total += int(line.split()[1]) << 10
+    except (OSError, ValueError):
+        return None
+    return total
 
 def _libc() -> Optional[ctypes.CDLL]:
     global _LIBC

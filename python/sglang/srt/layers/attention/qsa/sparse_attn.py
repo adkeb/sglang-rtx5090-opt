@@ -26,10 +26,23 @@ _L20_CONFIGS = [
 ]
 
 
+_SM120_CONFIGS = [
+    (32, (32, 8, 2)),
+    (64, (64, 8, 2)),
+    (128, (64, 4, 2)),
+    (float("inf"), (32, 4, 2)),
+]
+
+
 def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
-    table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
+    if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 12:
+        table = _SM120_CONFIGS
+    elif "H20" in torch.cuda.get_device_name(0):
+        table = _H20_CONFIGS
+    else:
+        table = _L20_CONFIGS
     return next(cfg for limit, cfg in table if total_q <= limit)
 
 
@@ -821,12 +834,21 @@ def qwen_sparse_kv_extraction_compact_triton(
     the front (``expand_qsa_block_indices`` sorts them that way): ``valid_count`` is a
     count, not a mask, so a ``-1`` in the middle of a row would shift the packing.
     """
-    fp4 = k_scales is not None
+    # Detect FP4 from the payload dtype: callers may not pass the scales even
+    # though the pool stores an FP4 (packed E2M1) KV cache.
+    fp4 = k.dtype == torch.float4_e2m1fn_x2
     _, heads, dim = k.shape
     if fp4:
         assert k.is_contiguous() and v.is_contiguous()
+        assert k_scales is not None and v_scales is not None
         assert k_scales.is_contiguous() and v_scales.is_contiguous()
-        dim *= 2
+        # FP4 KV is packed two elements per byte. Triton has no FP4 pointer type
+        # (BITWIDTH_DICT stops at fp8), so hand the kernel the packed uint8 view.
+        # The kernel already addresses the pool in bytes -- `code = row * (dim // 2)
+        # + dims // 2` and `high = dims % 2` select the nibble -- so `dim` stays the
+        # number of FP4 elements and must NOT be doubled here.
+        k = k.view(torch.uint8)
+        v = v.view(torch.uint8)
     block_topk = 16
     zero_fill = zero_fill_cols > 0
     num_cols = zero_fill_cols if zero_fill else topk

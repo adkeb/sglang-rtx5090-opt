@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from functools import cache, partial
 from typing import Iterable, Optional, Tuple
 
@@ -961,6 +962,9 @@ class DFlashGroupedConv(nn.Module):
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
         self.fused = _muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
+        self.cuda_fused_finish = _is_cuda and (
+            os.environ.get("SGLANG_DISABLE_DFLASH_FUSED_CONV", "0") != "1"
+        )
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
         return self.fused and conv_applies(
@@ -968,6 +972,14 @@ class DFlashGroupedConv(nn.Module):
             block_size=self.block_size,
             taps=self.taps,
             num_groups=self.num_groups,
+        )
+
+    def _cuda_finish_applies(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            self.cuda_fused_finish
+            and hidden_states.is_cuda
+            and hidden_states.dim() == 2
+            and hidden_states.shape[-1] <= 4096
         )
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
@@ -1039,6 +1051,22 @@ class DFlashGroupedConv(nn.Module):
                 norm.weight,
                 norm.variance_epsilon,
                 block_size=self.block_size,
+            )
+        if self._cuda_finish_applies(hidden_states) and _is_plain_rmsnorm(norm):
+            from sglang.srt.speculative.dflash_triton_ops import (
+                dflash_conv_finish_add_rmsnorm,
+            )
+
+            return dflash_conv_finish_add_rmsnorm(
+                hidden_states,
+                coefficients,
+                self.base_kernel[1],
+                residual,
+                norm.weight,
+                norm.variance_epsilon,
+                block_size=self.block_size,
+                group_size=self.group_size,
+                taps=self.taps,
             )
         return norm(self.finish(hidden_states, coefficients), residual)
 
@@ -1147,7 +1175,7 @@ class DFlashDecoderLayer(nn.Module):
             return self.post_feedforward_layernorm(hidden_states), residual, None
         if mlp_kernel is None:
             return hidden_states, residual, None
-        if self.mlp_conv.fused:
+        if self.mlp_conv.fused or self.mlp_conv._cuda_finish_applies(hidden_states):
             return hidden_states, residual, (self.mlp_conv, mlp_kernel)
         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
 
@@ -1351,9 +1379,13 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    @property
+    def target_hidden_width(self) -> int:
+        return int(self.fc.input_size if self.quantizable else self.fc.in_features)
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = self.target_hidden_width
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -1896,6 +1928,110 @@ class CandidateSelector(nn.Module):
         return tokens, q_rows
 
 
+def _check_hot_token_ids(
+    token_ids: torch.Tensor, *, vocab_size: int, top_k: int
+) -> None:
+    if token_ids.ndim != 1 or token_ids.dtype.is_floating_point:
+        raise ValueError("--speculative-token-map must be a 1-D list of token ids.")
+    if token_ids.numel() < top_k:
+        raise ValueError(
+            f"--speculative-token-map has {token_ids.numel()} ids; DFLASH draws "
+            f"{top_k} candidates per position and needs at least that many."
+        )
+    lo, hi = int(token_ids.min()), int(token_ids.max())
+    if lo < 0 or hi >= vocab_size:
+        raise ValueError(
+            f"--speculative-token-map ids must lie in [0, {vocab_size}); "
+            f"got [{lo}, {hi}]."
+        )
+    if torch.unique(token_ids).numel() != token_ids.numel():
+        raise ValueError("--speculative-token-map has repeated ids.")
+
+
+def _pack_marlin_draft_head(
+    weight: torch.Tensor, mode: str
+) -> Tuple[torch.Tensor, torch.Tensor, object, torch.Tensor, int, int]:
+    """Pack a dense BF16 [N, K] head matrix into Marlin W4A16 (int4 g=64) or
+    Marlin W8A16 (fp8 per-channel) in row chunks (<150 MB peak temp VRAM).
+    Target verification still runs the untouched full BF16 lm_head (100% lossless).
+    """
+    from sglang.kernels.ops.quantization.gptq_marlin_repack import gptq_marlin_repack
+    from sglang.srt.layers.quantization.marlin_utils import (
+        marlin_make_workspace,
+        marlin_permute_scales,
+    )
+    from sglang.srt.layers.quantization.marlin_utils_fp8 import (
+        fp8_fused_exponent_bias_into_scales,
+    )
+    from sglang.srt.layers.quantization.utils import get_scalar_types
+
+    _, scalar_types = get_scalar_types()
+    N, K = int(weight.shape[0]), int(weight.shape[1])
+    device = weight.device
+    N_pad = ((N + 63) // 64) * 64
+    ws = marlin_make_workspace(device)
+    empty_perm = torch.empty(0, dtype=torch.int32, device=device)
+    chunk_rows = 8192
+
+    if mode == "fp8":
+        packed = torch.zeros((K // 4, N_pad), dtype=torch.int32, device=device)
+        s_fp8 = torch.ones((N_pad,), dtype=torch.bfloat16, device=device)
+        for start in range(0, N, chunk_rows):
+            end = min(start + chunk_rows, N)
+            wc = weight[start:end].float()
+            sc = (wc.abs().amax(dim=1) / 448.0).clamp(min=1e-12)
+            sc_bf = sc.to(torch.bfloat16)
+            s_fp8[start:end] = sc_bf
+            qc = (wc / sc_bf[:, None].float()).to(torch.float8_e4m3fn)
+            qu8 = qc.view(torch.uint8).t().contiguous()
+            packed[:, start:end] = (
+                qu8.view(K // 4, 4, end - start)
+                .permute(0, 2, 1)
+                .contiguous()
+                .view(torch.int32)
+                .view(K // 4, end - start)
+            )
+            del wc, sc, sc_bf, qc, qu8
+        w_marlin = gptq_marlin_repack(packed, empty_perm, K, N_pad, 8)
+        del packed
+        sc_marlin = marlin_permute_scales(
+            fp8_fused_exponent_bias_into_scales(s_fp8.view(1, N_pad)), K, N_pad, -1
+        )
+        del s_fp8
+        return w_marlin, sc_marlin, scalar_types.float8_e4m3fn, ws, N, N_pad
+
+    if mode == "int4":
+        group_size = 64
+        packed = torch.zeros((K // 8, N_pad), dtype=torch.int32, device=device)
+        s_i4 = torch.ones((K // group_size, N_pad), dtype=torch.bfloat16, device=device)
+        for start in range(0, N, chunk_rows):
+            end = min(start + chunk_rows, N)
+            m = end - start
+            w_g = weight[start:end].float().view(m, K // group_size, group_size)
+            sc = (w_g.abs().amax(dim=-1) / 7.0).clamp(min=1e-12).to(torch.bfloat16)
+            s_i4[:, start:end] = sc.t()
+            q_i4 = (
+                ((w_g / sc[:, :, None].float()).round().clamp(-8, 7) + 8)
+                .to(torch.int32)
+                .view(m, K)
+                .t()
+                .contiguous()
+                .view(K // 8, 8, m)
+            )
+            p_c = torch.zeros((K // 8, m), dtype=torch.int32, device=device)
+            for bit in range(8):
+                p_c |= (q_i4[:, bit, :] & 0xF) << (bit * 4)
+            packed[:, start:end] = p_c
+            del w_g, sc, q_i4, p_c
+        w_marlin = gptq_marlin_repack(packed, empty_perm, K, N_pad, 4)
+        del packed
+        sc_marlin = marlin_permute_scales(s_i4.contiguous(), K, N_pad, group_size)
+        del s_i4
+        return w_marlin, sc_marlin, scalar_types.uint4b8, ws, N, N_pad
+
+    raise ValueError(f"Unsupported SGLANG_DFLASH_DRAFT_HEAD_QUANT={mode!r}")
+
+
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
 
@@ -1922,6 +2058,12 @@ class DFlash2DraftModel(DFlashDraftModel):
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
+        # --speculative-token-map (PR #55374): target head rows of the hot ids.
+        self.hot_token_ids: Optional[torch.Tensor] = None
+        self.hot_head_weight: Optional[torch.Tensor] = None
+        # Optional Marlin W4A16/W8A16 draft candidate head (100% lossless target verify).
+        self._marlin_head: Optional[Tuple[torch.Tensor, torch.Tensor, object, torch.Tensor, int, int, int]] = None
+        self._marlin_head_mode: Optional[str] = None
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES): under TP the ranks' candidates
         # travel in one all-gather and one kernel merges them and applies the transform.
         # The head's shard count is checked per call: the head is attached later.
@@ -1940,12 +2082,115 @@ class DFlash2DraftModel(DFlashDraftModel):
             logits.div_(softcap).tanh_().mul_(softcap)
         return logits
 
+    def set_hot_vocab(self, token_ids: torch.Tensor, quant_mode: str = "off") -> None:
+        """Restrict draft candidates to token_ids (dense unsharded head only)."""
+        head = self.lm_head
+        assert head is not None, "draft_model.lm_head unset before set_hot_vocab"
+        if head.tp_size != 1 or not is_dense_head_weight(head.weight):
+            raise ValueError(
+                "--speculative-token-map with DFLASH needs a dense, unsharded "
+                f"lm_head; this one has tp_size={head.tp_size}."
+            )
+        _check_hot_token_ids(
+            token_ids,
+            vocab_size=head.org_vocab_size,
+            top_k=self.candidate_selector.top_k,
+        )
+        weight = head.weight
+        ids = token_ids.to(device=weight.device, dtype=torch.long)
+        self.hot_token_ids = ids
+        if _is_cuda and quant_mode in ("int4", "fp8") and weight.dtype == torch.bfloat16 and int(weight.shape[1]) % 128 == 0:
+            sub_weight = weight[ids]
+            w_m, sc_m, qtype, ws, n_orig, n_pad = _pack_marlin_draft_head(sub_weight, quant_mode)
+            self._marlin_head = (w_m, sc_m, qtype, ws, n_orig, n_pad, int(weight.shape[1]))
+            self._marlin_head_mode = quant_mode
+            self.hot_head_weight = None
+            del sub_weight
+            torch.cuda.empty_cache()
+        else:
+            self.hot_head_weight = sub_weight
+            self._marlin_head = None
+            self._marlin_head_mode = None
+        head._derived_weight_cache_error = (
+            "Online weight updates are not supported while DFLASH restricts draft "
+            "candidates with --speculative-token-map: the draft keeps a copy of the "
+            "target lm_head rows. Restart without --speculative-token-map to use "
+            "online weight updates."
+        )
+
+    def setup_quantized_draft_head(self, quant_mode: str) -> bool:
+        """Quantize the full-vocab draft candidate head to Marlin int4/fp8 on CUDA."""
+        if not _is_cuda or quant_mode not in ("int4", "fp8"):
+            return False
+        if self._marlin_head is not None or self.hot_head_weight is not None:
+            return False
+        head = self.lm_head
+        if head is None or head.tp_size != 1 or not is_dense_head_weight(head.weight):
+            return False
+        w = head.weight
+        if w.dtype != torch.bfloat16 or int(w.shape[1]) % 128 != 0:
+            return False
+        num_org = int(head.org_vocab_size)
+        w_m, sc_m, qtype, ws, n_orig, n_pad = _pack_marlin_draft_head(
+            w[:num_org], quant_mode
+        )
+        self._marlin_head = (w_m, sc_m, qtype, ws, n_orig, n_pad, int(w.shape[1]))
+        self._marlin_head_mode = quant_mode
+        head._derived_weight_cache_error = (
+            "Online weight updates are not supported while DFLASH uses a quantized "
+            "Marlin draft candidate head."
+        )
+        return True
+
     def compute_candidates(
         self, hidden: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
+        if self._marlin_head is not None:
+            from sglang.kernels.ops.gemm.gptq_marlin import gptq_marlin_gemm
+
+            w_m, sc_m, qtype, ws, n_orig, n_pad, size_k = self._marlin_head
+            h = hidden.to(torch.bfloat16).contiguous()
+            logits = gptq_marlin_gemm(
+                a=h,
+                c=None,
+                b_q_weight=w_m,
+                b_scales=sc_m,
+                global_scale=None,
+                b_zeros=None,
+                g_idx=None,
+                perm=None,
+                workspace=ws,
+                b_q_type=qtype,
+                size_m=int(h.shape[0]),
+                size_n=n_pad,
+                size_k=size_k,
+                is_k_full=True,
+                use_atomic_add=False,
+                use_fp32_reduce=True,
+            )
+            if n_pad != n_orig:
+                logits[:, n_orig:] = float("-inf")
+            vals, ids = radix_topk(logits, self.candidate_selector.top_k)
+            if self.hot_token_ids is not None:
+                return self.hot_token_ids[ids.long()], self._transform_unary_logits(vals)
+            return ids.long(), self._transform_unary_logits(vals)
+        if self.hot_head_weight is not None:
+            w = self.hot_head_weight
+            h = hidden.to(w.dtype)
+            backend = get_bf16_gemm_backend()
+            if (
+                (backend.is_cutedsl() or backend.is_gemv())
+                and h.is_cuda
+                and w.dtype == torch.bfloat16
+            ):
+                logits = bf16_gemm_dispatch(h, w, None)
+            else:
+                logits = torch.matmul(h, w.T)
+            vals, ids = radix_topk(logits, self.candidate_selector.top_k)
+            return self.hot_token_ids[ids.long()], self._transform_unary_logits(vals)
         fused = self.merge_candidates_fused and _is_pow2_above_one(self.lm_head.tp_size)
         if fused:
             ids, vals, _ = candidate_topk(

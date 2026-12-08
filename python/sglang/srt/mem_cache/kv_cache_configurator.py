@@ -3890,6 +3890,52 @@ class KVCacheConfigurator:
                 * get_schedule().mamba_full_memory_ratio
                 / (1 + get_schedule().mamba_full_memory_ratio)
             )
+            # When the user explicitly caps KV cache tokens via --max-total-tokens,
+            # reclaim static VRAM that the KV pool will never allocate into Mamba
+            # state/prefix slots instead of leaving it unused.
+            user_max_tokens = get_schedule().max_total_tokens
+            if user_max_tokens is not None and not self.is_draft_worker:
+                from sglang.srt.model_executor.pool_configurator import (
+                    DefaultPoolConfigurator,
+                    create_memory_pool_configurator,
+                )
+
+                configurator = create_memory_pool_configurator(self)
+                if (
+                    isinstance(configurator, DefaultPoolConfigurator)
+                    and configurator._cell_size > 0
+                ):
+                    page_size = get_schedule().page_size
+                    aligned_tokens = (
+                        (user_max_tokens // page_size) * page_size + page_size
+                    )
+                    kv_needed_bytes = (
+                        aligned_tokens * configurator._cell_size
+                        + configurator._fixed_overhead_bytes
+                        + self._dflash_draft_kv_ring_bytes()
+                    )
+                    # Reserve 32 MiB cushion + fixed_state_bytes so KV tokens never shrink.
+                    reclaim_budget = (
+                        total_rest_memory
+                        - kv_needed_bytes / (1 << 30)
+                        - (32 / 1024)
+                        - (
+                            fixed_state_bytes / (1 << 30)
+                            if reserves_spec_state
+                            else 0.0
+                        )
+                    )
+                    if reclaim_budget > mamba_budget:
+                        logger.info(
+                            "Reclaiming %.2f GiB capped KV surplus into Mamba budget "
+                            "(%.2f -> %.2f GiB; max_total_tokens=%d needs %.2f GiB).",
+                            reclaim_budget - mamba_budget,
+                            mamba_budget,
+                            reclaim_budget,
+                            user_max_tokens,
+                            kv_needed_bytes / (1 << 30),
+                        )
+                        mamba_budget = reclaim_budget
             mamba_budget_bytes = mamba_budget * (1 << 30)
 
             if reserves_spec_state:

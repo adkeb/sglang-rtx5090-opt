@@ -1564,7 +1564,46 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         actual_seq_len = mixed_qkv.shape[0]
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
-        if (
+        precomputed_alpha = None
+        precomputed_beta = None
+        precomputed_qk_l2norm = False
+        use_flashinfer_fused_prep = (
+            not is_target_verify
+            and is_cuda()
+            and not self._use_strided_target_verify_qkv
+            and getattr(
+                self.kernel_dispatcher.extend_kernel,
+                "supports_precomputed_prefill_prep",
+                False,
+            )
+            and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim
+            and layer.head_k_dim <= 256
+            and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
+            and not self.prefill_graph_extend_active()
+        )
+        if use_flashinfer_fused_prep:
+            from sglang.srt.layers.attention.linear.kernels.gdn_prefill_fused_prep import (
+                fused_gdn_prefill_prepare,
+            )
+
+            q_3d, k_3d, v_3d, precomputed_alpha, precomputed_beta = (
+                fused_gdn_prefill_prepare(
+                    mixed_qkv,
+                    a,
+                    b,
+                    layer.A_log,
+                    layer.dt_bias,
+                    layer.num_q_heads,
+                    layer.num_k_heads,
+                    layer.num_v_heads,
+                    layer.head_k_dim,
+                )
+            )
+            query = q_3d.unsqueeze(0)
+            key = k_3d.unsqueeze(0)
+            value = v_3d.unsqueeze(0)
+            precomputed_qk_l2norm = True
+        elif (
             (is_cuda() or is_hip() or is_xpu())
             and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
             and not self._use_strided_target_verify_qkv
@@ -1649,7 +1688,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     stable_rows=pp_spec_stable_rows_enabled(),
                 )
         else:
-            if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
+            if (
+                precomputed_alpha is not None
+                or self.kernel_dispatcher.extend_kernel.defers_prefill_gates
+            ):
                 g = beta = None
             else:
                 g, beta = self._prefill_gates(layer, a, b)
@@ -1699,6 +1741,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     forward_metadata.track_chunk_idx
                     if h_track_buf is not None
                     else None
+                ),
+                precomputed_alpha=precomputed_alpha,
+                precomputed_beta=precomputed_beta,
+                precomputed_qk_l2norm=precomputed_qk_l2norm,
+                direct_state_pool=(
+                    not needs_state_gather
+                    and getattr(forward_batch, "dp_local_start_pos", None) is None
+                    and not self.prefill_graph_extend_active()
                 ),
             )
 

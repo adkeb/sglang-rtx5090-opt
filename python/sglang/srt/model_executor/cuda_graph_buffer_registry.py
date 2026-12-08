@@ -25,6 +25,8 @@ slots (FB attribute name maps 1:1 to slot name).
 
 from __future__ import annotations
 
+import os
+
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
@@ -59,7 +61,10 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
                 dst.copy_(src)
 
     if dsts and dsts[0].is_cuda:
-        fast_path = envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()
+        fast_path = (
+            envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()
+            or os.environ.get("SGLANG_DISABLE_DFLASH_SM120_OPTS", "0") != "1"
+        )
         if fast_path and _has_foreach_copy and _one_dense_int_pair(dsts, srcs):
             # One foreach launch already writes what the small copy would; that kernel
             # pays off only across dtype pairs, and costs per-pair host checks.
@@ -452,8 +457,12 @@ class CudaGraphBufferRegistry:
 
         # Phase 1: reset padded regions where it matters (none when neither
         # axis is padded: reset_padding is then a no-op for every slot).
+        _fill_fast = (
+            envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()
+            or os.environ.get("SGLANG_DISABLE_DFLASH_SM120_OPTS", "0") != "1"
+        )
         if (
-            not envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()
+            not _fill_fast
             or raw_bs < padded_bs
             or raw_num_tokens < padded_num_tokens
         ):

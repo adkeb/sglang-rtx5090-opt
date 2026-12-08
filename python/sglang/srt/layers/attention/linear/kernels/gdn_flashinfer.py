@@ -270,10 +270,12 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             raise RuntimeError("FlashInfer GDN decode kernel is unavailable.")
 
         sm_major = torch.cuda.get_device_capability()[0]
+        self._sm_major = sm_major
         self.use_state_pool = sm_major >= 10
-        # The SM120 chunked-prefill kernel only accepts float32 initial
-        # states; SM100 accepts the state-pool dtype directly.
-        self._prefill_needs_fp32_state = sm_major >= 12
+        # FlashInfer >= 0.7.6 natively supports BF16 state pools and direct
+        # state_indices on both SM100 and SM120.
+        self._prefill_needs_fp32_state = False
+        self.supports_precomputed_prefill_prep = True
         self.supports_target_verify = sm_major in (9, 10)
         self._aligned_input_buffers: dict[tuple, torch.Tensor] = {}
         self._aligned_parameter_cache: dict[
@@ -571,7 +573,10 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         num_v_heads = v.shape[2]
         head_v_dim = v.shape[3]
 
-        q_fi, k_fi, v_fi = gdn_prefill_qkv_prepare_fwd(q[0], k[0], v[0])
+        if kwargs.get("precomputed_qk_l2norm", False):
+            q_fi, k_fi, v_fi = q[0], k[0], v[0]
+        else:
+            q_fi, k_fi, v_fi = gdn_prefill_qkv_prepare_fwd(q[0], k[0], v[0])
 
         output = kwargs.get("output")
         output_fi = None
@@ -598,41 +603,86 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 raise ValueError("FlashInfer GDN prefill output must be contiguous")
 
         # g (alpha) and beta: [1, seq, HV] -> [seq, HV], float32 for FlashInfer
-        alpha_fi = torch.exp(g[0].to(torch.float32))
-        beta_fi = beta[0].to(torch.float32)
+        precomputed_alpha = kwargs.get("precomputed_alpha")
+        precomputed_beta = kwargs.get("precomputed_beta")
+        if precomputed_alpha is not None and precomputed_beta is not None:
+            alpha_fi = precomputed_alpha
+            beta_fi = precomputed_beta
+        else:
+            alpha_fi = torch.exp(g[0].to(torch.float32))
+            beta_fi = beta[0].to(torch.float32)
 
-        ssm_cache_indices, live_rows, initial_state_fi = gather_pool_states(
-            ssm_states, cache_indices
-        )
-        initial_state_fi = initial_state_fi.to(
-            self._prefill_state_dtype(initial_state_fi.dtype)
-        )
         cu_seqlens = query_start_loc.to(torch.int64)
+        # On SM120, native non-CP beats CP by 1.24x-2.61x for <=1280 tokens
+        # (including short multi-turn Turn-2 prefills); CP wins above that.
+        use_cp: str | bool = (
+            False if (self._sm_major >= 12 and total_seq_len <= 1280) else "auto"
+        )
 
-        # Keep final state and checkpoints in the same kernel state dtype.
-        state_checkpoints = (
-            initial_state_fi.new_empty(
-                (num_state_checkpoints, *initial_state_fi.shape[1:])
+        use_direct_pool = (
+            bool(kwargs.get("direct_state_pool", False))
+            and self.use_state_pool
+            and ssm_states.is_contiguous()
+            and ssm_states.dtype == self._prefill_state_dtype(ssm_states.dtype)
+        )
+        if use_direct_pool:
+            state_checkpoints = (
+                ssm_states.new_empty(
+                    (num_state_checkpoints, *ssm_states.shape[1:])
+                )
+                if num_state_checkpoints > 0
+                else None
             )
-            if num_state_checkpoints > 0
-            else None
-        )
-        output_fi, output_state_fi = self._run_prefill(
-            q=q_fi,
-            k=k_fi,
-            v=v_fi,
-            alpha=alpha_fi,
-            beta=beta_fi,
-            initial_state=initial_state_fi,
-            cu_seqlens=cu_seqlens,
-            output=output_fi,
-            state_checkpoints=state_checkpoints,
-            checkpoint_cu_starts=state_checkpoint_cu_starts,
-            checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
-        )
+            output_fi, _ = self._run_prefill(
+                q=q_fi,
+                k=k_fi,
+                v=v_fi,
+                alpha=alpha_fi,
+                beta=beta_fi,
+                initial_state=ssm_states,
+                cu_seqlens=cu_seqlens,
+                output=output_fi,
+                state_checkpoints=state_checkpoints,
+                checkpoint_cu_starts=state_checkpoint_cu_starts,
+                checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
+                use_cp=use_cp,
+                state_indices=cache_indices.to(torch.int32),
+            )
+        else:
+            ssm_cache_indices, live_rows, initial_state_fi = gather_pool_states(
+                ssm_states, cache_indices
+            )
+            initial_state_fi = initial_state_fi.to(
+                self._prefill_state_dtype(initial_state_fi.dtype)
+            )
 
-        # Write back state to pool
-        scatter_pool_states(ssm_states, ssm_cache_indices, live_rows, output_state_fi)
+            # Keep final state and checkpoints in the same kernel state dtype.
+            state_checkpoints = (
+                initial_state_fi.new_empty(
+                    (num_state_checkpoints, *initial_state_fi.shape[1:])
+                )
+                if num_state_checkpoints > 0
+                else None
+            )
+            output_fi, output_state_fi = self._run_prefill(
+                q=q_fi,
+                k=k_fi,
+                v=v_fi,
+                alpha=alpha_fi,
+                beta=beta_fi,
+                initial_state=initial_state_fi,
+                cu_seqlens=cu_seqlens,
+                output=output_fi,
+                state_checkpoints=state_checkpoints,
+                checkpoint_cu_starts=state_checkpoint_cu_starts,
+                checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
+                use_cp=use_cp,
+            )
+
+            # Write back state to pool
+            scatter_pool_states(
+                ssm_states, ssm_cache_indices, live_rows, output_state_fi
+            )
 
         # Output: [seq, HV, V] -> [1, seq, HV, V]
         core_attn_out = output_fi.view(1, total_seq_len, num_v_heads, head_v_dim)
@@ -661,7 +711,14 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         checkpoint_cu_starts: Optional[torch.Tensor],
         checkpoint_every_n_tokens: int,
         use_cp: str | bool = "auto",
+        state_indices: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        extra_kwargs = {}
+        if state_indices is not None:
+            output_state = initial_state
+            extra_kwargs["state_indices"] = state_indices
+        else:
+            output_state = torch.empty_like(initial_state)
         return self._prefill_fn(
             q=q,
             k=k,
@@ -674,11 +731,12 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             cu_seqlens=cu_seqlens,
             use_qk_l2norm_in_kernel=False,
             output=output,
-            output_state=torch.empty_like(initial_state),
+            output_state=output_state,
             state_checkpoints=state_checkpoints,
             checkpoint_cu_starts=checkpoint_cu_starts,
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
             use_cp=use_cp,
+            **extra_kwargs,
         )
 
     def prewarm_extend(
@@ -709,7 +767,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         seq_len = max(checkpoint_every_n_tokens, 64)
         state_dtype = self._prefill_state_dtype(pool_state_dtype)
 
-        def batch(num_seqs: int):
+        def batch(num_seqs: int, direct_pool: bool = False):
             total = num_seqs * seq_len
             q = torch.zeros(
                 (total, num_qk_heads, head_k_dim), dtype=io_dtype, device=device
@@ -718,9 +776,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 (total, num_v_heads, head_v_dim), dtype=io_dtype, device=device
             )
             alpha = torch.ones((total, num_v_heads), dtype=torch.float32, device=device)
-            # extend() hands the kernel a gathered, contiguous state per sequence.
+            pool_rows = num_seqs + 1 if direct_pool else num_seqs
             initial_state = torch.zeros(
-                (num_seqs, num_v_heads, head_v_dim, head_k_dim),
+                (pool_rows, num_v_heads, head_v_dim, head_k_dim),
                 dtype=state_dtype,
                 device=device,
             )
@@ -735,6 +793,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                     0, total + 1, seq_len, dtype=torch.int64, device=device
                 ),
                 output=None,
+                state_indices=(
+                    torch.arange(1, num_seqs + 1, dtype=torch.int32, device=device)
+                    if direct_pool
+                    else None
+                ),
             )
             modes = {0: dict(state_checkpoints=None, checkpoint_cu_starts=None)}
             if checkpoint_every_n_tokens > 0:
@@ -754,47 +817,50 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             return inputs, modes
 
         num_runs = 0
-        # The native kernel's compile key does not depend on the sequence count.
-        # Serving needs it; a failure here is a real one and propagates.
-        inputs, modes = batch(1)
-        for every_n_tokens, checkpoints in modes.items():
-            self._run_prefill(
-                **inputs,
-                **checkpoints,
-                checkpoint_every_n_tokens=every_n_tokens,
-                use_cp=False,
-            )
-            num_runs += 1
-
-        # The context-parallel kernel is optional: when FlashInfer cannot run it
-        # for these inputs, a forced call raises ValueError while serving's
-        # "auto" warns and falls back to the native kernel warmed above.
-        rejected = set()
-        for num_seqs in _context_parallel_sequence_counts(
-            max(num_qk_heads, num_v_heads), device
-        ):
-            inputs, modes = batch(num_seqs)
+        direct_modes = (False, True) if self.use_state_pool else (False,)
+        for direct_pool in direct_modes:
+            # The native kernel's compile key does not depend on the sequence count.
+            # Serving needs it; a failure here is a real one and propagates.
+            inputs, modes = batch(1, direct_pool=direct_pool)
             for every_n_tokens, checkpoints in modes.items():
-                if every_n_tokens in rejected:
-                    continue
-                try:
-                    self._run_prefill(
-                        **inputs,
-                        **checkpoints,
-                        checkpoint_every_n_tokens=every_n_tokens,
-                        use_cp=True,
-                    )
-                except ValueError as e:
-                    rejected.add(every_n_tokens)
-                    logger.warning(
-                        "Skipping the FlashInfer GDN context-parallel prefill "
-                        "prewarm (checkpoint_every_n_tokens=%d): %s; serving "
-                        "falls back to the native prefill.",
-                        every_n_tokens,
-                        e,
-                    )
-                    continue
+                self._run_prefill(
+                    **inputs,
+                    **checkpoints,
+                    checkpoint_every_n_tokens=every_n_tokens,
+                    use_cp=False,
+                )
                 num_runs += 1
+
+            # The context-parallel kernel is optional: when FlashInfer cannot run it
+            # for these inputs, a forced call raises ValueError while serving's
+            # "auto" warns and falls back to the native kernel warmed above.
+            rejected = set()
+            for num_seqs in _context_parallel_sequence_counts(
+                max(num_qk_heads, num_v_heads), device
+            ):
+                inputs, modes = batch(num_seqs, direct_pool=direct_pool)
+                for every_n_tokens, checkpoints in modes.items():
+                    if every_n_tokens in rejected:
+                        continue
+                    try:
+                        self._run_prefill(
+                            **inputs,
+                            **checkpoints,
+                            checkpoint_every_n_tokens=every_n_tokens,
+                            use_cp=True,
+                        )
+                    except ValueError as e:
+                        rejected.add(every_n_tokens)
+                        logger.warning(
+                            "Skipping the FlashInfer GDN context-parallel prefill "
+                            "prewarm (checkpoint_every_n_tokens=%d, direct=%s): %s; "
+                            "serving falls back to the native prefill.",
+                            every_n_tokens,
+                            direct_pool,
+                            e,
+                        )
+                        continue
+                    num_runs += 1
         torch.cuda.current_stream(device).synchronize()
         return num_runs
 
