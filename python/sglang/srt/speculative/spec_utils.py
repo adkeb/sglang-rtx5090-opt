@@ -1481,9 +1481,21 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
         and batch.token_to_kv_pool_allocator.state.tracks_decode_state
     ):
         # Scheduler phase (outside forward isolation).
+        track_interval = mamba_track_grid(batch.tree_cache.page_size)
+        mamba_window_draft = max_speculative_num_draft_tokens()
+        if batch.spec_algorithm.is_dflash_family() and batch.batch_size() == 1:
+            from sglang.srt.speculative.wide_context_copy import max_wide_verify_width
+
+            wide_max_k = max_wide_verify_width(
+                block_size=int(mamba_window_draft or 8)
+            )
+            mamba_window_draft = min(
+                max(int(mamba_window_draft or 1), wide_max_k),
+                track_interval,
+            )
         batch.mamba_lazy_spec_prepare(
-            mamba_track_grid(batch.tree_cache.page_size),
-            max_speculative_num_draft_tokens(),
+            track_interval,
+            mamba_window_draft,
         )
     if batch.spec_algorithm.is_dflash_family():
         batch.spec_info.prepare_for_decode(batch)

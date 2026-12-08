@@ -86,7 +86,10 @@ from sglang.srt.speculative.dflash_draft_l2_prefetch import (
     DraftL2Prefetch,
     draft_l2_prefetch_tensors,
 )
-from sglang.srt.speculative.dflash_triton_ops import DFlashSuffixHybrid
+from sglang.srt.speculative.wide_context_copy import (
+    WideContextCopyEngine,
+    parse_wide_verify_widths,
+)
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     draft_kv_ring_is_paged,
@@ -843,10 +846,26 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._verify_host_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
         self._draft_noise_embeds_buf: Optional[torch.Tensor] = None  # [cap_bs, block_size, H]
         self._draft_noise_embeds_embed_id: int = 0
-        self._suffix_hybrid: Optional[DFlashSuffixHybrid] = None
+        self._suffix_hybrid: Optional[WideContextCopyEngine] = None
         self._enable_suffix_hybrid: bool = is_cuda() and (
             os.environ.get("SGLANG_DISABLE_DFLASH_SUFFIX_HYBRID", "0") != "1"
         )
+        self._wide_verify_widths: Tuple[int, ...] = (
+            parse_wide_verify_widths(block_size=int(self.block_size))
+            if self._enable_suffix_hybrid
+            else ()
+        )
+        self._wide_verify_target_states: dict[int, tuple] = {}
+        self._wide_verify_widths_ready: Tuple[int, ...] = ()
+        self._wide_draft_tokens_buf: Optional[torch.Tensor] = None
+        self._wide_positions_buf: Optional[torch.Tensor] = None
+        self._wide_cache_loc_buf: Optional[torch.Tensor] = None
+        self._wide_accept_len_buf: Optional[torch.Tensor] = None
+        self._wide_commit_lens_bufs: List[torch.Tensor] = []
+        self._wide_bonus_id_bufs: List[torch.Tensor] = []
+        self._wide_out_tokens_bufs: List[torch.Tensor] = []
+        self._wide_new_seq_lens_bufs: List[torch.Tensor] = []
+        self._wide_accept_slot: int = 0
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=int(self.block_size), device=self.device
         )
@@ -1259,16 +1278,18 @@ class DFlashWorkerV2(BaseSpecWorker):
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
         self._init_adaptive_verify_target_states()
+        self._init_wide_verify_target_states()
         if capture_decode_cuda_graph and self._use_aux_graph:
             self._init_aux_graph_runner()
         if self._enable_suffix_hybrid and self._suffix_hybrid is None:
             max_slots = int(self.model_runner.req_to_token_pool.req_to_token.shape[0])
-            self._suffix_hybrid = DFlashSuffixHybrid(
+            self._suffix_hybrid = WideContextCopyEngine(
                 max_slots=max_slots,
                 block_size=int(self.block_size),
                 device=self.device,
+                wide_widths=self._wide_verify_widths_ready,
             )
-            self._suffix_hybrid.warmup()
+            self._suffix_hybrid.warmup(active_wide_widths=self._wide_verify_widths_ready)
         if is_cuda():
             torch.cuda.empty_cache()
 
@@ -1466,6 +1487,172 @@ class DFlashWorkerV2(BaseSpecWorker):
                     sorted(self._adaptive_verify_target_states.keys()),
                 )
 
+    def _init_wide_verify_target_states(self) -> None:
+        """Initialize bs=1 target-verify states (CUDA graph + eager fallback) for
+        Wide Lossless ContextCopy widths K > block_size (e.g. K=16,32,64,128)."""
+        self._wide_verify_target_states = {}
+        self._wide_verify_widths_ready = ()
+        if (
+            not self._wide_verify_widths
+            or get_parallel().attn_dp_enabled
+            or get_parallel().tp_size != 1
+        ):
+            return
+        target_model_runner = self._target_worker.model_runner
+        eager_runner = getattr(target_model_runner, "eager_runner", None)
+        base_graph_runner = target_model_runner.decode_cuda_graph_runner
+        has_target_graphs = (
+            base_graph_runner is not None
+            and base_graph_runner is not eager_runner
+            and os.environ.get("SGLANG_DFLASH_WIDE_VERIFY_EAGER", "0") != "1"
+        )
+
+        shared_out = getattr(target_model_runner, "graph_shared_output", None)
+        shared_max_rows = int(getattr(shared_out, "max_rows", 0) or 0)
+        avail_before = (
+            get_available_gpu_memory(self.device, self.gpu_id, distributed=False)
+            if is_cuda()
+            else 0.0
+        )
+        # Resolve target wide widths: when K=128 exceeds graph_shared_output (e.g. c=12 -> 96 rows)
+        # and VRAM headroom < 2.6 GB (BF16 dense mode), substitute K=96 CUDA-graphed (0 extra
+        # logits/graph-pool VRAM, ~2x faster than eager K=128!). When shared_max_rows >= 128 or
+        # VRAM >= 2.6 GB (FP8 dense / c>=16), capture full K=128 CUDA graph directly!
+        tight_vram = has_target_graphs and avail_before < 2.60
+        has_w32_plus = any(w >= 32 for w in self._wide_verify_widths)
+        resolved_widths: list[int] = []
+        for w in self._wide_verify_widths:
+            if tight_vram and w <= 16 and has_w32_plus:
+                # Under tight BF16-dense VRAM (<2.6 GB), the confirmed ramp jumps
+                # 8 -> 32 -> 96 (tails <31 use zero-draft-skip K=8), so skip K=16
+                # graph to preserve extra VRAM headroom for 16K prefill.
+                if self._target_tp_rank == 0:
+                    logger.info(
+                        "DFLASH wide ContextCopy skipping K=%d graph under tight VRAM "
+                        "(free=%.2f GB < 2.6 GB; K=16 auto-enables when free>=2.6 GB).",
+                        w,
+                        avail_before,
+                    )
+                continue
+            if (
+                tight_vram
+                and w > shared_max_rows
+                and shared_max_rows >= 96
+            ):
+                if 96 not in resolved_widths:
+                    resolved_widths.append(96)
+                    if self._target_tp_rank == 0:
+                        logger.info(
+                            "DFLASH wide ContextCopy substituting K=96 CUDA-graphed for K=%d "
+                            "(free=%.2f GB, shared_rows=%d; full K=128 auto-enables when "
+                            "shared_rows>=128 or free>=2.6 GB).",
+                            w,
+                            avail_before,
+                            shared_max_rows,
+                        )
+            else:
+                if w not in resolved_widths:
+                    resolved_widths.append(w)
+
+        # Capture largest wide width first (128/96 -> 64 -> 32 -> 16) so smaller
+        # bs=1 graphs reuse the global graph memory pool allocations.
+        for width in sorted(resolved_widths, reverse=True):
+            attn_backend_k = None
+            try:
+                with get_spec().override(speculative_num_draft_tokens=width):
+                    backup_init = getattr(target_model_runner, "init_new_workspace", False)
+                    try:
+                        attn_backend_k = target_model_runner._get_attention_backend(
+                            init_new_workspace=False
+                        )
+                    finally:
+                        target_model_runner.init_new_workspace = backup_init
+                    attn_backend_k.prefill_attention_backend_str = (
+                        target_model_runner.prefill_attention_backend_str
+                    )
+                    attn_backend_k.decode_attention_backend_str = (
+                        target_model_runner.decode_attention_backend_str
+                    )
+                    target_model_runner.runner_ids.bind_and_verify_backends(
+                        [attn_backend_k]
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "DFLASH wide ContextCopy failed to init attn backend for width=%d: %s",
+                    width,
+                    exc,
+                )
+                continue
+
+            graph_runner_k = None
+            if has_target_graphs and is_cuda():
+                try:
+                    available_mem = get_available_gpu_memory(
+                        self.device, self.gpu_id, distributed=False
+                    )
+                    min_mem_gb = 0.55 if width <= shared_max_rows else 2.60
+                    if available_mem >= min_mem_gb:
+                        with get_spec().override(speculative_num_draft_tokens=width):
+                            runner_cls = target_model_runner._decode_cuda_graph_runner_cls()
+                            graph_runner_k = runner_cls(
+                                target_model_runner,
+                                attn_backend=attn_backend_k,
+                                speculative_num_steps=None,
+                                speculative_num_draft_tokens=width,
+                                capture_bs_override=[1],
+                            )
+                    else:
+                        logger.info(
+                            "DFLASH wide ContextCopy keeping width=%d eager to preserve prefill "
+                            "VRAM headroom (free=%.2f GB, shared_rows=%d, need=%.2f GB).",
+                            width,
+                            available_mem,
+                            shared_max_rows,
+                            min_mem_gb,
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "DFLASH wide ContextCopy CUDA graph capture failed for width=%d "
+                        "(falling back to eager verify): %s",
+                        width,
+                        exc,
+                    )
+                    graph_runner_k = None
+
+            self._wide_verify_target_states[width] = (attn_backend_k, graph_runner_k)
+            if self._target_tp_rank == 0:
+                logger.info(
+                    "DFLASH wide ContextCopy initialized width=%d (cuda_graph=%s).",
+                    width,
+                    graph_runner_k is not None,
+                )
+
+        self._wide_verify_widths_ready = tuple(sorted(self._wide_verify_target_states.keys()))
+        if self._wide_verify_widths_ready:
+            max_w = max(self._wide_verify_widths_ready)
+            dev = self.device
+            self._wide_draft_tokens_buf = torch.empty((1, max_w), dtype=torch.long, device=dev)
+            self._wide_positions_buf = torch.empty((1, max_w), dtype=torch.int64, device=dev)
+            self._wide_cache_loc_buf = torch.empty((1, max_w), dtype=torch.int64, device=dev)
+            self._wide_accept_len_buf = torch.empty((1,), dtype=torch.int32, device=dev)
+            self._wide_commit_lens_bufs = [
+                torch.empty((1,), dtype=torch.int32, device=dev) for _ in range(2)
+            ]
+            self._wide_bonus_id_bufs = [
+                torch.empty((1,), dtype=torch.int64, device=dev) for _ in range(2)
+            ]
+            self._wide_out_tokens_bufs = [
+                torch.empty((1, max_w), dtype=torch.int64, device=dev) for _ in range(2)
+            ]
+            self._wide_new_seq_lens_bufs = [
+                torch.empty((1,), dtype=torch.int64, device=dev) for _ in range(2)
+            ]
+            if self.draft_kv_ring is not None:
+                for w in self._wide_verify_widths_ready:
+                    self.draft_kv_ring.warm_block_locs(1, w)
+        if is_cuda():
+            torch.cuda.empty_cache()
+
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
         hidden = torch.zeros(
@@ -1605,6 +1792,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             peak_bytes,
             result.sampling_headroom_bytes,
         )
+        del candidates, target_logits, sampling_info
+        if is_cuda():
+            torch.cuda.empty_cache()
         return result
 
     def _stage_draft_sampler(self, *, bs: int, sampling_info) -> None:
@@ -2960,7 +3150,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 helper._k_workspace,
                 helper._v_workspace,
             )
-            max_rows = max(buckets) * int(self.block_size)
+            max_rows = max(
+                max(buckets) * int(self.block_size),
+                max(self._wide_verify_widths_ready, default=0),
+            )
             ws_dtype = helper.flat_kv_weight.dtype
             p_proj = torch.empty(
                 (max_rows, helper.n_layers * helper.layer_out_dim),
@@ -2996,6 +3189,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     device=self.device,
                     batched_small_copy=self._batched_small_copy,
                     extra_widths=extra_widths,
+                    wide_bs1_widths=self._wide_verify_widths_ready,
                 )
                 runner.capture()
         finally:
@@ -3387,6 +3581,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             int(self.block_size) if verify_width is None else int(verify_width)
         )
         is_truncated = effective_width < int(self.block_size)
+        is_wide = effective_width > int(self.block_size)
         candidates_verify = (
             candidates[:, :effective_width].contiguous() if is_truncated else candidates
         )
@@ -3446,7 +3641,25 @@ class DFlashWorkerV2(BaseSpecWorker):
                     candidates=candidates_verify,
                     target_predict=target_predict,
                 )
-            elif self._use_triton_accept_bonus:
+            elif is_wide and bs == 1 and self._use_triton_accept_bonus and self._wide_out_tokens_bufs:
+                slot = self._wide_accept_slot
+                self._wide_accept_slot = (slot + 1) % 2
+                accept_len = self._wide_accept_len_buf
+                commit_lens = self._wide_commit_lens_bufs[slot]
+                bonus = self._wide_bonus_id_bufs[slot]
+                out_tokens = self._wide_out_tokens_bufs[slot][:, :effective_width]
+                new_seq_lens = self._wide_new_seq_lens_bufs[slot]
+                _compute_dflash_accept_bonus_triton_unchecked(
+                    candidates=candidates,
+                    target_top1=target_predict,
+                    accept_lens_out=accept_len,
+                    commit_lens_out=commit_lens,
+                    bonus_ids_out=bonus,
+                    out_tokens_out=out_tokens,
+                    prefix_lens=prefix_lens,
+                    new_seq_lens_out=new_seq_lens,
+                )
+            elif self._use_triton_accept_bonus and not is_wide:
                 try:
                     (
                         accept_len,
@@ -3483,7 +3696,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     target_predict=target_predict,
                 )
         if out_tokens is None:
-            if self._use_triton_accept_bonus:
+            if self._use_triton_accept_bonus and not is_wide:
                 _, commit_lens, _, out_tokens, new_seq_lens = (
                     self._next_accept_bonus_buffers(bs)
                 )
@@ -3696,10 +3909,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                     max_slots = max(
                         64, int(self.model_runner.req_to_token_pool.size) + 1
                     )
-                    self._suffix_hybrid = DFlashSuffixHybrid(
+                    self._suffix_hybrid = WideContextCopyEngine(
                         max_slots=max_slots,
                         block_size=int(self.block_size),
                         device=self.device,
+                        wide_widths=self._wide_verify_widths_ready,
                     )
                 self._suffix_hybrid.seed_prefill(batch.req_pool_indices, batch.reqs)
 
@@ -3812,28 +4026,114 @@ class DFlashWorkerV2(BaseSpecWorker):
         assert self._draft_block_end_buf is not None
         assert self._draft_seq_lens_cpu_buf is not None
 
-        block_ids = self._draft_block_ids_buf[:bs]
         prefix_lens = batch.seq_lens
-        positions_2d = self._draft_block_positions_buf[:bs]
-        verify_out_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
-        if self._use_triton_prepare_block:
-            try:
-                _prepare_dflash_draft_block_unchecked(
-                    bonus_tokens=draft_input.bonus_tokens.view(-1),
-                    prefix_lens=prefix_lens.view(-1),
-                    req_pool_indices=batch.req_pool_indices.view(-1),
-                    req_to_token=self.model_runner.req_to_token_pool.req_to_token,
-                    block_ids_out=block_ids,
-                    positions_out=positions_2d,
-                    cache_loc_out=verify_out_cache_loc_2d,
-                    mask_token_id=int(self._mask_token_id),
+        _wide_plan = 0
+        if (
+            bs == 1
+            and self._suffix_hybrid is not None
+            and not batch.has_grammar
+            and _is_all_greedy(batch.sampling_info)
+        ):
+            _wide_plan = self._suffix_hybrid.choose_step_plan(
+                batch.reqs,
+                available_wide_widths=self._wide_verify_widths_ready,
+            )
+
+        if _wide_plan > 0:
+            _skip_draft_by_suffix = True
+            self._selector_sample = None
+            self._draft_feature = self._draft_confidence = None
+            verify_width = int(_wide_plan)
+            if verify_width > block_size and self._wide_draft_tokens_buf is not None:
+                draft_tokens = self._wide_draft_tokens_buf[:, :verify_width]
+                positions_2d = self._wide_positions_buf[:, :verify_width]
+                verify_cache_loc_2d = self._wide_cache_loc_buf[:, :verify_width]
+            else:
+                verify_width = block_size
+                draft_tokens = self._draft_block_tokens_buf[:1]
+                positions_2d = self._draft_block_positions_buf[:1]
+                verify_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:1]
+            self._suffix_hybrid.prepare_wide_draft_block(
+                req_pool_indices=batch.req_pool_indices,
+                bonus_tokens=draft_input.bonus_tokens.view(-1),
+                prefix_lens=prefix_lens.view(-1),
+                req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+                draft_tokens_out=draft_tokens,
+                positions_out=positions_2d,
+                cache_loc_out=verify_cache_loc_2d,
+                verify_width=verify_width,
+            )
+            verify_draft_tokens = draft_tokens
+            verify_positions = positions_2d.reshape(-1)
+            verify_cache_loc = verify_cache_loc_2d.reshape(-1)
+            verify_out_cache_loc_2d = verify_cache_loc_2d
+            verify_out_cache_loc = verify_cache_loc
+            positions = verify_positions
+            verify_iteration_ids = self.target_worker.model_runner.runner_ids.plan(
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=prefix_lens,
+                seq_lens_cpu=(
+                    draft_input.nxt_kv_lens_cpu
+                    if verify_width > block_size and draft_input.nxt_kv_lens_cpu is not None
+                    else (
+                        batch.seq_lens_cpu
+                        if batch.seq_lens_cpu is not None
+                        else draft_input.nxt_kv_lens_cpu
+                    )
+                ),
+                write_virtual=verify_cache_loc,
+                read_extent=verify_width,
+            )
+            iteration_ids = verify_iteration_ids
+            verify_ring_block_locs = (
+                self.draft_kv_ring.block_locs(
+                    batch.req_pool_indices, verify_positions, verify_width
                 )
-            except Exception as e:
-                self._use_triton_prepare_block = False
-                logger.warning(
-                    "DFLASH Triton prepare_block failed; falling back to eager path: %s",
-                    e,
-                )
+                if self.draft_kv_ring is not None
+                else None
+            )
+        else:
+            _skip_draft_by_suffix = False
+            block_ids = self._draft_block_ids_buf[:bs]
+            positions_2d = self._draft_block_positions_buf[:bs]
+            verify_out_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
+            if self._use_triton_prepare_block:
+                try:
+                    _prepare_dflash_draft_block_unchecked(
+                        bonus_tokens=draft_input.bonus_tokens.view(-1),
+                        prefix_lens=prefix_lens.view(-1),
+                        req_pool_indices=batch.req_pool_indices.view(-1),
+                        req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+                        block_ids_out=block_ids,
+                        positions_out=positions_2d,
+                        cache_loc_out=verify_out_cache_loc_2d,
+                        mask_token_id=int(self._mask_token_id),
+                    )
+                except Exception as e:
+                    self._use_triton_prepare_block = False
+                    logger.warning(
+                        "DFLASH Triton prepare_block failed; falling back to eager path: %s",
+                        e,
+                    )
+                    block_ids.fill_(int(self._mask_token_id))
+                    block_ids[:, 0].copy_(draft_input.bonus_tokens)
+                    torch.add(
+                        prefix_lens.unsqueeze(1),
+                        self._block_pos_offsets,
+                        out=positions_2d,
+                    )
+                    end_offset = prefix_lens + block_size
+                    verify_out_cache_loc = assign_extend_cache_locs_func(
+                        req_pool_indices=batch.req_pool_indices,
+                        req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+                        start_offset=prefix_lens,
+                        end_offset=end_offset,
+                        batch_size=bs,
+                        draft_token_num=block_size,
+                        device=device,
+                    )
+                    verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
+            else:
                 block_ids.fill_(int(self._mask_token_id))
                 block_ids[:, 0].copy_(draft_input.bonus_tokens)
                 torch.add(
@@ -3852,67 +4152,30 @@ class DFlashWorkerV2(BaseSpecWorker):
                     device=device,
                 )
                 verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
-        else:
-            block_ids.fill_(int(self._mask_token_id))
-            block_ids[:, 0].copy_(draft_input.bonus_tokens)
-            torch.add(
-                prefix_lens.unsqueeze(1),
-                self._block_pos_offsets,
-                out=positions_2d,
-            )
-            end_offset = prefix_lens + block_size
-            verify_out_cache_loc = assign_extend_cache_locs_func(
+
+            positions = positions_2d.reshape(-1)
+            verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
+            # The iteration's window -- the draft block, the verify and the
+            # target-hidden KV writes all write it -- planned once.
+            iteration_ids = self.target_worker.model_runner.runner_ids.plan(
                 req_pool_indices=batch.req_pool_indices,
-                req_to_token=self.model_runner.req_to_token_pool.req_to_token,
-                start_offset=prefix_lens,
-                end_offset=end_offset,
-                batch_size=bs,
-                draft_token_num=block_size,
-                device=device,
-            )
-            verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
-
-        positions = positions_2d.reshape(-1)
-        verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
-        # The iteration's window -- the draft block, the verify and the
-        # target-hidden KV writes all write it -- planned once.
-        iteration_ids = self.target_worker.model_runner.runner_ids.plan(
-            req_pool_indices=batch.req_pool_indices,
-            seq_lens=prefix_lens,
-            seq_lens_cpu=(
-                batch.seq_lens_cpu
-                if batch.seq_lens_cpu is not None
-                else draft_input.nxt_kv_lens_cpu
-            ),
-            write_virtual=verify_out_cache_loc,
-            read_extent=block_size,
-        )
-
-        ring_block_locs = None
-        if self.draft_kv_ring is not None:
-            ring_block_locs = self.draft_kv_ring.block_locs(
-                batch.req_pool_indices, positions, block_size
+                seq_lens=prefix_lens,
+                seq_lens_cpu=(
+                    batch.seq_lens_cpu
+                    if batch.seq_lens_cpu is not None
+                    else draft_input.nxt_kv_lens_cpu
+                ),
+                write_virtual=verify_out_cache_loc,
+                read_extent=block_size,
             )
 
-        _skip_draft_by_suffix = (
-            bs == 1
-            and self._suffix_hybrid is not None
-            and self._suffix_hybrid.skip_enabled
-            and not batch.has_grammar
-            and _is_all_greedy(batch.sampling_info)
-            and self._acceptance_estimator is None
-            and self._suffix_hybrid.can_skip_draft(batch.reqs)
-        )
-        if _skip_draft_by_suffix:
-            self._selector_sample = None
-            self._draft_feature = self._draft_confidence = None
-            draft_tokens = self._draft_block_tokens_buf[:bs]
-            draft_tokens.copy_(block_ids)
-            self._suffix_hybrid.match_and_override(
-                req_pool_indices=batch.req_pool_indices,
-                draft_tokens=draft_tokens,
-            )
-        else:
+            ring_block_locs = None
+            if self.draft_kv_ring is not None:
+                ring_block_locs = self.draft_kv_ring.block_locs(
+                    batch.req_pool_indices, positions, block_size
+                )
+
+        if not _skip_draft_by_suffix:
             # Fast path: positions 1..block_size-1 are ALWAYS the constant <|MASK|> token.
             # Pre-fill a static [cap_bs, block_size, H] buffer with the mask embedding once
             # and only look up the `bs` live bonus tokens per step (8x fewer gathers, 0 allocs).
@@ -4184,31 +4447,28 @@ class DFlashWorkerV2(BaseSpecWorker):
                     draft_tokens=draft_tokens,
                 )
 
-        verify_width = (
-            int(self.block_size)
-            if _skip_draft_by_suffix
-            else self._select_adaptive_verify_width(batch=batch, bs=bs)
-        )
-        (
-            verify_draft_tokens,
-            verify_positions,
-            verify_cache_loc_2d,
-            verify_cache_loc,
-            verify_iteration_ids,
-            verify_ring_block_locs,
-        ) = self._slice_verify_window_for_width(
-            verify_width=verify_width,
-            batch=batch,
-            draft_input=draft_input,
-            prefix_lens=prefix_lens,
-            draft_tokens=draft_tokens,
-            positions_2d=positions_2d,
-            positions=positions,
-            verify_out_cache_loc_2d=verify_out_cache_loc_2d,
-            verify_out_cache_loc=verify_out_cache_loc,
-            iteration_ids=iteration_ids,
-            ring_block_locs=ring_block_locs,
-        )
+        if not _skip_draft_by_suffix:
+            verify_width = self._select_adaptive_verify_width(batch=batch, bs=bs)
+            (
+                verify_draft_tokens,
+                verify_positions,
+                verify_cache_loc_2d,
+                verify_cache_loc,
+                verify_iteration_ids,
+                verify_ring_block_locs,
+            ) = self._slice_verify_window_for_width(
+                verify_width=verify_width,
+                batch=batch,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                positions_2d=positions_2d,
+                positions=positions,
+                verify_out_cache_loc_2d=verify_out_cache_loc_2d,
+                verify_out_cache_loc=verify_out_cache_loc,
+                iteration_ids=iteration_ids,
+                ring_block_locs=ring_block_locs,
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -4266,7 +4526,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             else:
                 seq_lens_cpu_backup = batch.seq_lens_cpu
                 seq_lens_sum_backup = batch.seq_lens_sum
-                if seq_lens_cpu_backup is not None:
+                if verify_width > block_size and draft_input.nxt_kv_lens_cpu is not None:
+                    # Wide verify overlap bound: nxt_kv_lens_cpu already covers
+                    # committed prefix + previous in-flight wide commit + verify_width.
+                    batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
+                    batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
+                elif seq_lens_cpu_backup is not None:
                     # Verify host bound = committed prefix + active verify width.
                     verify_host_seq_lens = self._verify_host_seq_lens_cpu_buf[:bs]
                     verify_host_seq_lens.copy_(seq_lens_cpu_backup)
@@ -4384,6 +4649,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self._adaptive_verify_controller is not None
                 and len(self._adaptive_verify_target_states) > 1
                 and self._draft_confidence is None
+                and verify_width <= int(self.block_size)
                 and SIMULATE_ACC_LEN <= 0
             ):
                 self._observe_adaptive_verify_accept_lens(
@@ -4414,10 +4680,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             if self._suffix_hybrid is not None and not batch.has_grammar:
                 self._suffix_hybrid.commit_decode(
                     req_pool_indices=batch.req_pool_indices,
-                    anchor_tokens=draft_tokens[:, 0],
+                    anchor_tokens=verify_draft_tokens[:, 0],
                     out_tokens=out_tokens,
                     commit_lens=commit_lens,
+                    verify_width=verify_width,
+                    reqs=batch.reqs,
+                    has_wide_tiers=self._wide_verify_widths_ready,
                 )
+                self._suffix_hybrid.record_dispatched_width(batch.reqs, verify_width)
 
             if self._need_mamba_verify_commit:
                 assert seq_lens_pre_verify is not None
@@ -4499,6 +4769,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             next_draft_input=next_draft_input,
             side_stream_done=self._aux_done if self._aux_pending else None,
             speculative_num_draft_tokens=int(self.block_size),
+            speculative_output_stride=(
+                int(verify_width) if verify_width > int(self.block_size) else int(self.block_size)
+            ),
             # The non-overlap (sync) scheduler path advances batch.seq_lens
             # from the result; overlap carries it via next_draft_input instead.
             new_seq_lens=new_seq_lens,
@@ -4646,16 +4919,19 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     @contextlib.contextmanager
     def _use_adaptive_verify_target_state(self, *, verify_width: int, active: bool):
-        if (
-            not active
-            or verify_width >= int(self.block_size)
-            or verify_width not in self._adaptive_verify_target_states
-        ):
+        if not active or verify_width == int(self.block_size):
+            yield
+            return
+        if verify_width > int(self.block_size):
+            state = self._wide_verify_target_states.get(verify_width)
+        else:
+            state = self._adaptive_verify_target_states.get(verify_width)
+        if state is None:
             yield
             return
         target_mr = self._target_worker.model_runner
         orig_state = (target_mr.attn_backend, target_mr.decode_cuda_graph_runner)
-        attn_k, runner_k = self._adaptive_verify_target_states[verify_width]
+        attn_k, runner_k = state
         target_mr.attn_backend = attn_k
         target_mr.decode_cuda_graph_runner = runner_k
         try:

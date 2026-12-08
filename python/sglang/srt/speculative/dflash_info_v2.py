@@ -146,6 +146,32 @@ class DFlashDraftInputV2(SpecInput):
         nxt_kv_lens, num_needed_tokens = add_spec_decode_headroom_pages(
             batch, nxt_kv_lens, num_needed_tokens
         )
+        if bs == 1 and not batch.has_grammar:
+            from sglang.srt.mem_cache.capacity import tokens_fit
+            from sglang.srt.runtime_context import get_spec
+            from sglang.srt.speculative.wide_context_copy import max_wide_verify_width
+
+            spec_block = int(get_spec().speculative_num_draft_tokens or 8)
+            wide_max_k = max_wide_verify_width(block_size=spec_block)
+            if wide_max_k > spec_block:
+                page_size = batch.token_to_kv_pool_allocator.page_size
+                req0 = batch.reqs[0]
+                row_width = int(batch.req_to_token_pool.req_to_token.shape[1])
+                wide_reserve = 2 * wide_max_k
+                target = min(
+                    row_width,
+                    (int(req0.kv.kv_committed_len) + wide_reserve + page_size - 1)
+                    // page_size
+                    * page_size,
+                )
+                if target > nxt_kv_lens[0]:
+                    extra = target - nxt_kv_lens[0]
+                    if tokens_fit(
+                        batch.token_to_kv_pool_allocator,
+                        num_needed_tokens + page_size + extra,
+                    ):
+                        nxt_kv_lens[0] = target
+                        num_needed_tokens += extra
 
         committed_lens = [int(req.kv.kv_committed_len) for req in batch.reqs]
         top_ks = [int(req.sampling_params.top_k) for req in batch.reqs]

@@ -555,14 +555,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         logits_buffer_rows = self._next_token_logits_buffer_capacity_rows(
             self.max_num_token
         )
+        shared_out = self.model_runner.graph_shared_output
+        if shared_out is not None and logits_buffer_rows <= shared_out.max_rows:
+            next_token_logits_buffer = shared_out.get_logits_buffer(
+                self.model_runner.model_config.vocab_size, rows=logits_buffer_rows
+            )
+        else:
+            # Let the CUDA graph allocate logits inside the shared global graph pool
+            # (zero extra persistent VRAM outside the pool).
+            next_token_logits_buffer = None
         self.buffers: DecodeInputBuffers = DecodeInputBuffers.create(
             device=self.device,
             max_bs=self.max_bs,
             max_num_token=self.max_num_token,
             hidden_size=self.model_runner.model_config.hidden_size,
-            next_token_logits_buffer=self.model_runner.graph_shared_output.get_logits_buffer(
-                self.model_runner.model_config.vocab_size, rows=logits_buffer_rows
-            ),
+            next_token_logits_buffer=next_token_logits_buffer,
             dtype=self.model_runner.model_config.dtype,
             num_dp_ranks=self.num_dp_ranks,
             pp_size=self.pp_size,
@@ -1194,7 +1201,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             _slot("encoder_lens") if registry.has_slot("encoder_lens") else None
         )
         mrope_positions = _slot("mrope_positions")
-        next_token_logits_buffer = buffers.next_token_logits_buffer[:num_tokens]
+        next_token_logits_buffer = (
+            buffers.next_token_logits_buffer[:num_tokens]
+            if buffers.next_token_logits_buffer is not None
+            else None
+        )
         aux_hidden_states_buffer = (
             buffers.aux_hidden_states[:num_tokens]
             if buffers.aux_hidden_states is not None

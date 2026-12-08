@@ -2250,7 +2250,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             del sub_weight
             torch.cuda.empty_cache()
         else:
-            self.hot_head_weight = sub_weight
+            self.hot_head_weight = weight[ids].contiguous()
             self._marlin_head = None
             self._marlin_head_mode = None
         head._derived_weight_cache_error = (

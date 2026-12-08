@@ -57,6 +57,8 @@ class ShortConvPool:
         self.layer_map = {layer_id: i for i, layer_id in enumerate(layer_ids)}
         self.conv_state = None
         self.intermediate_conv_state = None
+        self._wide_verify_active = False
+        self._wide_intermediate_conv_state = None
         if not layer_ids or state_shape is None:
             return
 
@@ -100,11 +102,37 @@ class ShortConvPool:
         assert layer_id in self.layer_map
         return self.conv_state[self.layer_map[layer_id]]
 
+    def set_wide_verify_mode(self, active: bool, max_k: int = 0) -> None:
+        if not active:
+            self._wide_verify_active = False
+            return
+        if self.conv_state is None or self.intermediate_conv_state is None:
+            self._wide_verify_active = False
+            return
+        if (
+            self._wide_intermediate_conv_state is None
+            or self._wide_intermediate_conv_state.shape[2] < max_k
+        ):
+            alloc_k = max(int(max_k), 1)
+            self._wide_intermediate_conv_state = torch.zeros(
+                (self.conv_state.shape[0], 1, alloc_k, *self.conv_state.shape[2:]),
+                dtype=self.intermediate_conv_state.dtype,
+                device=self.intermediate_conv_state.device,
+            )
+        self._wide_verify_active = True
+
+    @property
+    def active_intermediate_conv_state(self) -> Optional[torch.Tensor]:
+        if self._wide_verify_active and self._wide_intermediate_conv_state is not None:
+            return self._wide_intermediate_conv_state
+        return self.intermediate_conv_state
+
     def layer_intermediate_cache(self, layer_id: int) -> Optional[torch.Tensor]:
-        if self.intermediate_conv_state is None:
+        buf = self.active_intermediate_conv_state
+        if buf is None:
             return None
         assert layer_id in self.layer_map
-        return self.intermediate_conv_state[self.layer_map[layer_id]]
+        return buf[self.layer_map[layer_id]]
 
     def clear(self):
         if self.conv_state is not None:
@@ -161,6 +189,8 @@ class NGramPool:
         self.device = device
         self.context = None
         self.intermediate_context = None
+        self._wide_verify_active = False
+        self._wide_intermediate_context = None
         if context_len <= 0:
             return
 
@@ -206,9 +236,44 @@ class NGramPool:
                 device=self.context.device, dtype=self.context.dtype
             )
 
+    def set_wide_verify_mode(self, active: bool, max_k: int = 0) -> None:
+        if not active:
+            self._wide_verify_active = False
+            return
+        if self.context is None or self.intermediate_context is None:
+            self._wide_verify_active = False
+            return
+        if (
+            self._wide_intermediate_context is None
+            or self._wide_intermediate_context.shape[1] < max_k
+        ):
+            alloc_k = max(int(max_k), 128)
+            self._wide_intermediate_context = torch.full(
+                (1, alloc_k, self.context.shape[1]),
+                self.eos_token_id,
+                dtype=self.intermediate_context.dtype,
+                device=self.intermediate_context.device,
+            )
+        self._wide_verify_active = True
+
+    @property
+    def active_intermediate_context(self) -> Optional[torch.Tensor]:
+        if self._wide_verify_active and self._wide_intermediate_context is not None:
+            return self._wide_intermediate_context
+        return self.intermediate_context
+
     def set_intermediate_context(
         self, context: torch.Tensor, indices: Optional[torch.Tensor] = None
     ):
+        if self._wide_verify_active and self._wide_intermediate_context is not None:
+            if context.numel() > 0:
+                context = context.to(
+                    device=self.context.device, dtype=self.context.dtype
+                )
+                self._wide_intermediate_context[
+                    : context.shape[0], : context.shape[1]
+                ].copy_(context)
+            return
         if self.intermediate_context is not None and context.numel() > 0:
             context = context.to(device=self.context.device, dtype=self.context.dtype)
             if indices is None:

@@ -1,3 +1,4 @@
+import os
 import time
 from typing import Optional, Tuple, Union
 
@@ -726,6 +727,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         )
         self._use_strided_target_verify_qkv = False
+        self._wide_verify_active = False
+        self._wide_verify_width = 0
+        self._wide_verify_prefill_fn = None
         # A prefill batch never holds more requests than the pool.
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
@@ -802,12 +806,29 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 get_prefill_num_tokens_to_capture(capture_tokens)
             )
         elif supported:
-            # Another extend kernel is captured only inside an external body.
+            # Another extend kernel is captured inside an external body, OR when
+            # SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND is explicitly enabled with
+            # FlashInferGDNKernel we capture tiny breakable buckets via TritonGDNKernel
+            # (eliminating 30 GDN graph breaks on Turn-2 / short prefills while keeping
+            # FlashInfer for all large eager prefills).
             body = external_prefill_body(self._model_runner.model)
             max_seqs = None if body is None else body.linear_prefill_graph_seqs(self)
-            supported = max_seqs is not None
-            if supported:
+            if max_seqs is not None:
+                supported = True
                 self.prefill_graph_max_seqs = min(self.req_to_token_pool.size, max_seqs)
+            else:
+                from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+                    FlashInferGDNKernel,
+                )
+
+                buckets = get_prefill_num_tokens_to_capture(capture_tokens)
+                supported = (
+                    isinstance(self.kernel_dispatcher.extend_kernel, FlashInferGDNKernel)
+                    and bool(buckets)
+                    and all(b >= FLA_CHUNK_SIZE for b in buckets)
+                )
+                if supported and getattr(self, "_prefill_graph_triton_kernel", None) is None:
+                    self._prefill_graph_triton_kernel = TritonGDNKernel()
         rank0_log(
             "GDN prefill extend inside breakable prefill CUDA graphs: "
             + ("on" if supported else "unsupported here, layers keep breaking")
@@ -820,6 +841,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def init_prefill_graph_metadata(
         self, forward_batch: ForwardBatch
     ) -> GDNPrefillGraphMetadata:
+        self._set_wide_verify_mode(False)
         cache_indices = self._prefill_graph_cache_indices(forward_batch)
         meta = GDNPrefillGraphMetadata.allocate(
             num_tokens=forward_batch.positions.shape[0],
@@ -838,6 +860,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def refresh_prefill_graph_metadata(
         self, meta: GDNPrefillGraphMetadata, forward_batch: ForwardBatch
     ) -> None:
+        self._set_wide_verify_mode(False)
         self._fill_prefill_graph_metadata(
             meta=meta,
             forward_batch=forward_batch,
@@ -1029,12 +1052,137 @@ class GDNAttnBackend(MambaAttnBackendBase):
             pairs, dtype=torch.int32, device="cpu", pin_memory=is_pin_memory_available()
         ).to(self.device, non_blocking=True)
 
+    def _standard_spec_verify_k(self) -> int:
+        mamba_cache = self.state_pool.mamba_cache
+        icw_list = getattr(mamba_cache, "intermediate_conv_window", None)
+        if icw_list:
+            icw = icw_list[0]
+            if icw is not None:
+                return int(icw.shape[2] if icw.ndim == 5 else icw.shape[1])
+        return int(get_spec().speculative_num_draft_tokens or 0)
+
+    def _ensure_wide_verify_scratch(self, min_k: int):
+        from sglang.kernels.ops.attention.linear.gdn_wide_verify import (
+            GDNWideVerifyScratch,
+            prewarm_gdn_wide_verify_commit,
+        )
+
+        from sglang.kernels.ops.attention.linear.gdn_wide_verify import (
+            parse_wide_verify_max_k,
+        )
+
+        mamba_pool = self.state_pool
+        scratch = getattr(mamba_pool, "_wide_verify_scratch", None)
+        req_k = int(min_k)
+        mamba_caches = None
+        if scratch is None or scratch.max_k < req_k:
+            mamba_caches = mamba_pool.get_speculative_mamba2_params_all_layers()
+            temporal = mamba_caches.temporal
+            conv0 = mamba_caches.conv[0]
+            num_layers, _, HV, V, K = temporal.shape
+            conv_dim = int(conv0.shape[2])
+            conv_state_len = int(conv0.shape[3])
+            H_k = (conv_dim - HV * V) // (2 * K)
+            assert H_k > 0 and (H_k * K * 2 + HV * V) == conv_dim, (
+                f"Unexpected GDN conv_dim={conv_dim} for HV={HV}, V={V}, K={K}"
+            )
+            # In tight-VRAM regimes (<2.8 GiB free, e.g. Mode A BF16 dense), use
+            # 1-slot dump state_buf (saves 60 MiB!) and cap initial alloc to 96
+            # (matching Mode A max graph width) so ascending capture never reallocates.
+            free_bytes = (
+                torch.cuda.mem_get_info(temporal.device)[0]
+                if temporal.is_cuda
+                else (1 << 34)
+            )
+            has_final_state = free_bytes >= int(2.8 * (1 << 30))
+            cfg_max_k = parse_wide_verify_max_k(is_dflash=True)
+            alloc_k = max(req_k, min(cfg_max_k, 96) if not has_final_state else max(cfg_max_k, 128))
+            scratch = GDNWideVerifyScratch(
+                mamba_layer_ids=mamba_pool.mamba_layer_ids,
+                num_q_heads=H_k,
+                num_k_heads=H_k,
+                num_v_heads=HV,
+                head_k_dim=K,
+                head_v_dim=V,
+                conv_dim=conv_dim,
+                conv_state_len=conv_state_len,
+                conv_dtype=conv0.dtype,
+                ssm_dtype=temporal.dtype,
+                max_k=alloc_k,
+                device=temporal.device,
+                has_final_state=has_final_state,
+            )
+            mamba_pool._wide_verify_scratch = scratch
+            mamba_pool._wide_verify_prewarmed_widths = set()
+        # Pre-warm commit Triton kernels for this width during init/capture so
+        # no Triton CUDA modules device-load live when free VRAM is tight.
+        prewarmed = getattr(mamba_pool, "_wide_verify_prewarmed_widths", None)
+        if prewarmed is None:
+            prewarmed = set()
+            mamba_pool._wide_verify_prewarmed_widths = prewarmed
+        if req_k not in prewarmed and not torch.cuda.is_current_stream_capturing():
+            if mamba_caches is None:
+                mamba_caches = mamba_pool.get_speculative_mamba2_params_all_layers()
+            prewarm_gdn_wide_verify_commit(
+                temporal=mamba_caches.temporal,
+                conv_states_list=mamba_caches.conv,
+                scratch=scratch,
+                verify_width=req_k,
+            )
+            prewarmed.add(req_k)
+        if self._wide_verify_prefill_fn is None:
+            from flashinfer.gdn_prefill import chunk_gated_delta_rule
+
+            self._wide_verify_prefill_fn = chunk_gated_delta_rule
+        return scratch
+
+    def _set_wide_verify_mode(self, active: bool, width: int = 0) -> None:
+        self._wide_verify_active = bool(active)
+        self._wide_verify_width = int(width) if active else 0
+        mamba_pool = self.state_pool
+        if mamba_pool is not None:
+            mamba_pool._wide_verify_active = bool(active)
+            mamba_pool._wide_verify_width = int(width) if active else 0
+        router = getattr(self.token_to_kv_pool, "layer_router", None)
+        if router is not None:
+            from sglang.srt.mem_cache.ple_state_pool import (
+                NGRAM_PART,
+                SHORT_CONV_PART,
+            )
+
+            scratch = getattr(mamba_pool, "_wide_verify_scratch", None) if mamba_pool is not None else None
+            alloc_k = max(int(width), int(scratch.max_k) if scratch is not None else 0) if active else 0
+            for part_name in (SHORT_CONV_PART, NGRAM_PART):
+                pv = router.part_view(part_name)
+                if pv is not None and hasattr(pv, "set_wide_verify_mode"):
+                    pv.set_wide_verify_mode(bool(active), alloc_k)
+
     def _init_target_verify_qkv_routing(self, forward_batch: ForwardBatch) -> None:
         # CUDA-graph metadata leaves mode and draft count at their defaults.
         if not forward_batch.forward_mode.is_target_verify():
             self._use_strided_target_verify_qkv = False
+            self._set_wide_verify_mode(False)
             return
 
+        spec_info = forward_batch.spec_info
+        draft_token_num = (
+            int(getattr(spec_info, "draft_token_num", 0) or 0)
+            if spec_info is not None
+            else 0
+        )
+        standard_k = self._standard_spec_verify_k()
+        if (
+            is_cuda()
+            and standard_k > 0
+            and draft_token_num > standard_k
+            and getattr(self.forward_metadata, "retrieve_parent_token", None) is None
+        ):
+            self._ensure_wide_verify_scratch(draft_token_num)
+            self._set_wide_verify_mode(True, draft_token_num)
+            self._use_strided_target_verify_qkv = False
+            return
+
+        self._set_wide_verify_mode(False)
         metadata = self.forward_metadata
         mamba_pool = self.state_pool
         mamba_cache = mamba_pool.mamba_cache
@@ -1413,8 +1561,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         """forward_extend's plain-extend chain on a captured bucket's static
         tables, so every launch grid depends only on the bucket. Rows past the
         batch belong to no sequence; chunk_fwd_o leaves them zero."""
-        if not isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel):
-            raise RuntimeError("only an external prefill body captures this extend")
+        extend_kernel = self.kernel_dispatcher.extend_kernel
+        if not isinstance(extend_kernel, TritonGDNKernel):
+            extend_kernel = getattr(self, "_prefill_graph_triton_kernel", None)
+            if extend_kernel is None:
+                raise RuntimeError("only an external prefill body captures this extend")
         meta = self.prefill_graph_metadata
         layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
@@ -1443,7 +1594,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ).transpose(0, 1)
         query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
         g, beta = self._prefill_gates(layer, a, b)
-        core_attn_out, _, h = self.kernel_dispatcher.extend(
+        core_attn_out, _, h = extend_kernel.extend(
             q=query,
             k=key,
             v=value,
@@ -1509,6 +1660,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ssm_states=ssm_states,
                 cache_indices=cache_indices,
             )
+        if is_target_verify and self._wide_verify_active:
+            return self._wide_verify_forward(
+                layer=layer,
+                forward_batch=forward_batch,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                retrieve_parent_token=retrieve_parent_token,
+            )
         if is_target_verify:
             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
             intermediate_state_cache = mamba_cache_params.intermediate_ssm
@@ -1554,6 +1717,39 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states_contig = ssm_states
             state_cache_indices = cache_indices
 
+        qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+        precomputed_alpha = None
+        precomputed_beta = None
+        precomputed_qk_l2norm = False
+        use_flashinfer_fused_prep = (
+            not is_target_verify
+            and is_cuda()
+            and not self._use_strided_target_verify_qkv
+            and getattr(
+                self.kernel_dispatcher.extend_kernel,
+                "supports_precomputed_prefill_prep",
+                False,
+            )
+            and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim
+            and layer.head_k_dim <= 256
+            and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
+            and not self.prefill_graph_extend_active()
+        )
+        use_fused_conv_prep = (
+            use_flashinfer_fused_prep
+            and os.environ.get("SGLANG_GDN_FUSED_CONV_PREP", "1") != "0"
+            and forward_metadata.conv_block_table is None
+            and forward_metadata.query_start_loc is not None
+            and forward_batch.extend_seq_lens_cpu is not None
+            and len(forward_batch.extend_seq_lens_cpu) > 0
+            and sum(forward_batch.extend_seq_lens_cpu) == mixed_qkv.shape[0]
+            and mixed_qkv.stride(1) == 1
+            and layer.conv_weights.shape[-1] == 4
+            and conv_states_contig.shape[-1] == 3
+            and layer.activation in (None, "silu", "swish")
+            and (layer.head_k_dim & (layer.head_k_dim - 1)) == 0
+        )
+
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
@@ -1583,34 +1779,47 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     mixed_qkv_to_track
                 )
 
-            mixed_qkv = self._convolve_prefill(
-                layer,
-                forward_batch,
-                mixed_qkv,
-                conv_states_contig,
-                state_cache_indices,
-            )
+            if not use_fused_conv_prep:
+                mixed_qkv = self._convolve_prefill(
+                    layer,
+                    forward_batch,
+                    mixed_qkv,
+                    conv_states_contig,
+                    state_cache_indices,
+                )
 
         actual_seq_len = mixed_qkv.shape[0]
-        qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
-        precomputed_alpha = None
-        precomputed_beta = None
-        precomputed_qk_l2norm = False
-        use_flashinfer_fused_prep = (
-            not is_target_verify
-            and is_cuda()
-            and not self._use_strided_target_verify_qkv
-            and getattr(
-                self.kernel_dispatcher.extend_kernel,
-                "supports_precomputed_prefill_prep",
-                False,
+        if use_fused_conv_prep:
+            from sglang.srt.layers.attention.linear.kernels.gdn_prefill_fused_prep import (
+                fused_gdn_conv1d_prefill_prepare,
             )
-            and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim
-            and layer.head_k_dim <= 256
-            and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
-            and not self.prefill_graph_extend_active()
-        )
-        if use_flashinfer_fused_prep:
+
+            q_3d, k_3d, v_3d, precomputed_alpha, precomputed_beta = (
+                fused_gdn_conv1d_prefill_prepare(
+                    mixed_qkv,
+                    layer.conv_weights,
+                    layer.bias,
+                    conv_states_contig,
+                    forward_batch.extend_prefix_lens > 0,
+                    state_cache_indices,
+                    forward_metadata.query_start_loc,
+                    forward_batch.extend_seq_lens_cpu,
+                    a,
+                    b,
+                    layer.A_log,
+                    layer.dt_bias,
+                    layer.num_q_heads,
+                    layer.num_k_heads,
+                    layer.num_v_heads,
+                    layer.head_k_dim,
+                    activation=layer.activation,
+                )
+            )
+            query = q_3d.unsqueeze(0)
+            key = k_3d.unsqueeze(0)
+            value = v_3d.unsqueeze(0)
+            precomputed_qk_l2norm = True
+        elif use_flashinfer_fused_prep:
             from sglang.srt.layers.attention.linear.kernels.gdn_prefill_fused_prep import (
                 fused_gdn_prefill_prepare,
             )
@@ -1954,6 +2163,130 @@ class GDNAttnBackend(MambaAttnBackendBase):
             use_qk_l2norm_in_kernel=not qk_normalized,
         )
         return output
+
+    def _wide_verify_forward(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        conv_states: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        retrieve_parent_token: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Fast CUDA-graph-capturable Wide Target Verify (bs=1, K=16..128) for GDN."""
+        from sglang.kernels.ops.attention.linear.gdn_wide_verify import (
+            WIDE_VERIFY_MID_CHECKPOINT_STEP,
+        )
+        from sglang.srt.layers.attention.linear.kernels.gdn_prefill_fused_prep import (
+            fused_gdn_prefill_prepare,
+        )
+
+        assert retrieve_parent_token is None, (
+            "GDN wide verify supports linear draft chains only (topk <= 1)"
+        )
+        seq_len = mixed_qkv.shape[0]
+        draft_token_num = int(forward_batch.spec_info.draft_token_num)
+        batch_size = seq_len // draft_token_num
+        assert batch_size == 1 and seq_len == draft_token_num, (
+            f"GDN wide verify supports bs=1 only, got bs={batch_size}, "
+            f"seq_len={seq_len}, draft_token_num={draft_token_num}"
+        )
+
+        scratch = self.state_pool._wide_verify_scratch
+        l_idx = scratch.layer_id_to_idx[layer.layer_id]
+        K = draft_token_num
+
+        # 1. Parallel read-only causal conv1d + deduplicated rollback window store (zero register spill @ K=128).
+        from sglang.kernels.ops.attention.linear.gdn_wide_verify import (
+            gdn_wide_verify_conv1d,
+        )
+
+        if layer.conv_weights.shape[-1] == 4 and conv_states.shape[-1] == 3:
+            mixed_qkv_post = gdn_wide_verify_conv1d(
+                mixed_qkv=mixed_qkv,
+                conv_states=conv_states,
+                weight=layer.conv_weights,
+                bias=layer.bias,
+                activation=layer.activation,
+                state_indices=cache_indices[:1],
+                conv_phys_layer=scratch.conv_phys[l_idx],
+                out=scratch.conv_out_tmp[:K],
+                null_block_id=-1,
+            )
+        else:
+            mixed_qkv_reshaped = mixed_qkv.view(1, K, -1).transpose(1, 2)
+            mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
+                mixed_qkv_reshaped,
+                conv_states,
+                layer.conv_weights,
+                layer.bias,
+                layer.activation,
+                conv_state_indices=cache_indices[:1],
+                intermediate_conv_window=scratch.conv_view[l_idx, :, :K],
+                intermediate_state_indices=scratch.zero_i32,
+            )
+            mixed_qkv_post = mixed_qkv_processed.transpose(1, 2).view(K, -1)
+
+        # 2. Single-launch QKV split + QK L2Norm + FP32 alpha/beta directly into static scratch.
+        q_3d, k_3d, v_3d, alpha_fi, beta_fi = fused_gdn_prefill_prepare(
+            mixed_qkv_post,
+            a,
+            b,
+            layer.A_log,
+            layer.dt_bias,
+            layer.num_q_heads,
+            layer.num_k_heads,
+            layer.num_v_heads,
+            layer.head_k_dim,
+            q_out=scratch.q_tmp[:K],
+            k_out=scratch.k_buf[l_idx, :K],
+            v_out=scratch.v_buf[l_idx, :K],
+            alpha_out=scratch.alpha_buf[l_idx, :K],
+            beta_out=scratch.beta_buf[l_idx, :K],
+        )
+
+        # 3. FlashInfer SM120 chunked GDN prefill (read-only on ssm_states[slot]).
+        slot_i32 = (
+            cache_indices[:1]
+            if cache_indices.dtype == torch.int32
+            else cache_indices[:1].to(torch.int32)
+        ).clamp_min(0)
+        has_mid = (
+            bool(scratch.has_mid_ckpt)
+            and K > WIDE_VERIFY_MID_CHECKPOINT_STEP
+            and K % WIDE_VERIFY_MID_CHECKPOINT_STEP == 0
+        )
+        out_fi = scratch.out_tmp[:K]
+        self._wide_verify_prefill_fn(
+            q=q_3d,
+            k=k_3d,
+            v=v_3d,
+            g=alpha_fi,
+            beta=beta_fi,
+            scale=None,
+            initial_state=ssm_states,
+            output_final_state=True,
+            cu_seqlens=scratch.get_cu_seqlens(K),
+            use_qk_l2norm_in_kernel=False,
+            output=out_fi,
+            output_state=scratch.state_buf,
+            state_indices=slot_i32,
+            output_state_indices=scratch.layer_indices_i32[l_idx],
+            state_checkpoints=scratch.state_buf if has_mid else None,
+            checkpoint_cu_starts=scratch.ckpt_cu_2 if has_mid else None,
+            checkpoint_every_n_tokens=(
+                WIDE_VERIFY_MID_CHECKPOINT_STEP if has_mid else 0
+            ),
+            checkpoint_state_indices=(
+                scratch.layer_ckpt_indices_i32[l_idx] if has_mid else None
+            ),
+            use_cp=False,
+        )
+        return out_fi.view(1, K, layer.num_v_heads, layer.head_v_dim)
 
     def _replayssm_fold_target_verify(
         self,

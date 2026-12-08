@@ -36,6 +36,7 @@ class DFlashAuxGraphRunner:
         device: torch.device,
         batched_small_copy: bool = False,
         extra_widths: Sequence[int] = (),
+        wide_bs1_widths: Sequence[int] = (),
     ):
         self.capture_bs = sorted(set(int(bs) for bs in capture_bs))
         if not self.capture_bs or self.capture_bs[0] < 1:
@@ -46,12 +47,15 @@ class DFlashAuxGraphRunner:
             {self.block_size, *(int(w) for w in extra_widths if 1 <= int(w) <= self.block_size)},
             reverse=True,
         )
+        self.wide_bs1_widths = tuple(
+            sorted({int(w) for w in wide_bs1_widths if int(w) > self.block_size}, reverse=True)
+        )
         self.hidden_width = int(hidden_width)
         self.hidden_dtype = hidden_dtype
         self.device = device
         self._append = append_fn
         self._batched_small_copy = batched_small_copy
-        rows = self.max_bs * self.block_size
+        rows = max(self.max_bs * self.block_size, max(self.wide_bs1_widths, default=0))
         # Serving copies into these outside inference mode, so avoid inference tensors.
         self.hidden = torch.zeros(
             (rows, self.hidden_width), dtype=hidden_dtype, device=device
@@ -78,6 +82,17 @@ class DFlashAuxGraphRunner:
         self._pool = torch.cuda.graph_pool_handle()
         stream = torch.cuda.Stream(device=self.device)
         current = torch.cuda.current_stream(self.device)
+        # Capture wide bs=1 widths first so largest allocations seed the shared pool.
+        for width in self.wide_bs1_widths:
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream):
+                self._run(1, width)
+            current.wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self._pool, stream=stream):
+                self._run(1, width)
+            current.wait_stream(stream)
+            self.graphs[(width, 1)] = graph
         # Largest width & batch first so smaller buckets share the pool allocations.
         for width in self.capture_widths:
             for bs in reversed(self.capture_bs):
@@ -100,6 +115,8 @@ class DFlashAuxGraphRunner:
         if rows % bs != 0:
             return False
         width = rows // bs
+        if width > self.block_size:
+            return bs == 1 and (width, 1) in self.graphs
         return (width, self.bucket_for(bs)) in self.graphs
 
     def bucket_for(self, bs: int) -> int:
@@ -115,9 +132,9 @@ class DFlashAuxGraphRunner:
     ) -> torch.cuda.CUDAGraph:
         """Copy live batch tensors into static buffers and return the graph."""
         bs = int(commit_lens.shape[0])
-        bucket = self.bucket_for(bs)
         rows = int(target_hidden.shape[0])
         width = rows // bs
+        bucket = 1 if width > self.block_size else self.bucket_for(bs)
         small_dsts = [
             self.cache_loc[:rows],
             self.positions[:rows],

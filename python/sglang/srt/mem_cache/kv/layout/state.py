@@ -613,20 +613,44 @@ class ShortConvView:
         )
         self.conv_state = tensors.get("short_conv")
         self.intermediate_conv_state = scratch.get("intermediate_short_conv")
+        self._wide_verify_active = False
+        self._wide_intermediate_conv_state = None
 
     @property
     def enabled(self):
         return self.conv_state is not None
 
+    def set_wide_verify_mode(self, active: bool, max_k: int = 0) -> None:
+        if not active:
+            self._wide_verify_active = False
+            return
+        if self.conv_state is None or self.intermediate_conv_state is None:
+            self._wide_verify_active = False
+            return
+        if (
+            self._wide_intermediate_conv_state is None
+            or self._wide_intermediate_conv_state.shape[2] < max_k
+        ):
+            alloc_k = max(int(max_k), 1)
+            self._wide_intermediate_conv_state = torch.zeros(
+                (self.conv_state.shape[0], 1, alloc_k, *self.conv_state.shape[2:]),
+                dtype=self.intermediate_conv_state.dtype,
+                device=self.intermediate_conv_state.device,
+            )
+        self._wide_verify_active = True
+
+    @property
+    def active_intermediate_conv_state(self):
+        if self._wide_verify_active and self._wide_intermediate_conv_state is not None:
+            return self._wide_intermediate_conv_state
+        return self.intermediate_conv_state
+
     def layer_cache(self, layer_id):
         return self.conv_state[self.layer_map[layer_id]]
 
     def layer_intermediate_cache(self, layer_id):
-        return (
-            None
-            if self.intermediate_conv_state is None
-            else self.intermediate_conv_state[self.layer_map[layer_id]]
-        )
+        buf = self.active_intermediate_conv_state
+        return None if buf is None else buf[self.layer_map[layer_id]]
 
     def clear(self):
         # The arena spans other bands too; fresh state slots are reset by StateView.
@@ -642,10 +666,38 @@ class NGramView:
         self.intermediate_context = scratch.get("intermediate_ngram")
         self.context_len = 0 if part is None else part.shape[0]
         self.eos_token_id = 0 if part is None else part.reset_value
+        self._wide_verify_active = False
+        self._wide_intermediate_context = None
 
     @property
     def enabled(self):
         return self.context is not None
+
+    def set_wide_verify_mode(self, active: bool, max_k: int = 0) -> None:
+        if not active:
+            self._wide_verify_active = False
+            return
+        if self.context is None or self.intermediate_context is None:
+            self._wide_verify_active = False
+            return
+        if (
+            self._wide_intermediate_context is None
+            or self._wide_intermediate_context.shape[1] < max_k
+        ):
+            alloc_k = max(int(max_k), 128)
+            self._wide_intermediate_context = torch.full(
+                (1, alloc_k, self.context.shape[1]),
+                self.eos_token_id,
+                dtype=self.intermediate_context.dtype,
+                device=self.intermediate_context.device,
+            )
+        self._wide_verify_active = True
+
+    @property
+    def active_intermediate_context(self):
+        if self._wide_verify_active and self._wide_intermediate_context is not None:
+            return self._wide_intermediate_context
+        return self.intermediate_context
 
     def get_context(self, indices):
         return self.context.index_select(0, indices.to(dtype=torch.long))
@@ -655,6 +707,13 @@ class NGramView:
             self.context[indices.to(dtype=torch.long)] = context.to(self.context)
 
     def set_intermediate_context(self, context, indices=None):
+        if self._wide_verify_active and self._wide_intermediate_context is not None:
+            if context.numel():
+                context = context.to(self._wide_intermediate_context)
+                self._wide_intermediate_context[
+                    : context.shape[0], : context.shape[1]
+                ].copy_(context)
+            return
         if self.intermediate_context is not None and context.numel():
             context = context.to(self.intermediate_context)
             if indices is None:

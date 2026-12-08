@@ -1672,6 +1672,50 @@ class HybridLinearAttnBackend(AttentionBackend):
         mamba_pool = self.linear_attn_backend.state_pool
         mamba_caches = mamba_pool.get_speculative_mamba2_params_all_layers()
 
+        # Wide Target Verify (bs=1, K > standard_spec_k): single-launch 30-layer
+        # GDN SSM + conv commit + PLE wide commit, keeping ReplaySSM cursors clean.
+        if getattr(mamba_pool, "_wide_verify_active", False):
+            verify_width = int(getattr(mamba_pool, "_wide_verify_width", 0))
+            scratch = getattr(mamba_pool, "_wide_verify_scratch", None)
+            try:
+                if request_number > 0:
+                    assert request_number == 1 and scratch is not None, (
+                        f"GDN wide verify commit expects bs=1 and initialized scratch, "
+                        f"got bs={request_number}, scratch={scratch is not None}"
+                    )
+                    from sglang.kernels.ops.attention.linear.gdn_wide_verify import (
+                        commit_gdn_wide_verify,
+                    )
+
+                    commit_gdn_wide_verify(
+                        temporal=mamba_caches.temporal,
+                        conv_states_list=mamba_caches.conv,
+                        scratch=scratch,
+                        state_batch_indices=state_indices_tensor,
+                        accept_lens=last_correct_step_indices + 1,
+                        last_correct_step_indices=last_correct_step_indices,
+                        verify_width=verify_width,
+                        mamba_track_indices=mamba_track_indices,
+                        mamba_steps_to_track=mamba_steps_to_track,
+                        null_block_id=-1,
+                    )
+                    self._update_ple_state_after_mtp_verify(
+                        state_indices_tensor,
+                        last_correct_step_indices,
+                        mamba_track_indices,
+                        mamba_steps_to_track,
+                        src_indices_raw=None,
+                    )
+            finally:
+                mamba_pool._wide_verify_active = False
+                mamba_pool._wide_verify_width = 0
+                router = self.linear_attn_backend.token_to_kv_pool.layer_router
+                for part_name in (SHORT_CONV_PART, NGRAM_PART):
+                    pv = router.part_view(part_name)
+                    if pv is not None and hasattr(pv, "set_wide_verify_mode"):
+                        pv.set_wide_verify_mode(False)
+            return
+
         # ReplaySSM-KDA: the accepted drafts live in the ring (written during
         # verify); no intermediate_ssm is allocated. Replay the accepted
         # prefix into `temporal` instead of scattering an intermediate state.
@@ -1864,28 +1908,46 @@ def commit_ple_states_after_verify(
 
     state_pairs = []
     short_conv_pool = router.part_view(SHORT_CONV_PART)
+    short_conv_inter = (
+        None
+        if short_conv_pool is None
+        else getattr(
+            short_conv_pool,
+            "active_intermediate_conv_state",
+            short_conv_pool.intermediate_conv_state,
+        )
+    )
     if (
         short_conv_pool is not None
         and short_conv_pool.conv_state is not None
-        and short_conv_pool.intermediate_conv_state is not None
+        and short_conv_inter is not None
     ):
         state_pairs.append(
             (
                 short_conv_pool.conv_state,
-                short_conv_pool.intermediate_conv_state,
+                short_conv_inter,
             )
         )
 
     ngram_pool = router.part_view(NGRAM_PART)
+    ngram_inter = (
+        None
+        if ngram_pool is None
+        else getattr(
+            ngram_pool,
+            "active_intermediate_context",
+            ngram_pool.intermediate_context,
+        )
+    )
     if (
         ngram_pool is not None
         and ngram_pool.context is not None
-        and ngram_pool.intermediate_context is not None
+        and ngram_inter is not None
     ):
         state_pairs.append(
             (
                 ngram_pool.context.unsqueeze(0),
-                ngram_pool.intermediate_context.unsqueeze(0),
+                ngram_inter.unsqueeze(0),
             )
         )
 
