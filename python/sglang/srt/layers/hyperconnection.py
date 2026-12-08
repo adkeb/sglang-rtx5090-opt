@@ -274,29 +274,33 @@ class GatedResidual(nn.Module):
     def _sm120_boundary_mix(
         self, hyper_input: torch.Tensor, pending: Optional[_PendingCombine]
     ):
-        """Fused SM120 mix for <= 16 rows, applying a pending combine first;
-        None when the operands do not fit it."""
+        """Fused SM120 mix for ALL M >= 1 (zero-atomic decode + fused TC prefill),
+        applying a pending combine first; None when the operands do not fit it."""
         if not (
             self._sm120_boundary_ok
             and hyper_input.ndim == 2
-            and 1 <= hyper_input.shape[0] <= 64
+            and hyper_input.shape[0] >= 1
             and not is_batch_invariant_mode_enabled()
         ):
             return None
-        from sglang.kernels.ops.gemm.hc_boundary_sm120 import hc_boundary_sm120
-        from sglang.kernels.ops.gemm.hc_mix_sm120 import can_use_hc_mix_sm120
+        from sglang.kernels.ops.gemm.hc_boundary_sm120 import (
+            can_use_hc_boundary_sm120,
+            hc_boundary_sm120,
+        )
 
         down = self.input_mix_weight_down.weight
         up = self.input_mix_weight_up.weight
         source = hyper_input if pending is None else pending.residual
-        if not can_use_hc_mix_sm120(
+        if not can_use_hc_boundary_sm120(
             source, down, up, self.hc_count, self.hidden_size, self.hc_norm.weight
         ):
             return None
         if pending is not None and not (
             pending.block_output.is_contiguous()
             and pending.block_output.dtype == torch.bfloat16
+            and pending.block_output.data_ptr() % 32 == 0
             and hyper_input.is_contiguous()
+            and hyper_input.data_ptr() % 32 == 0
         ):
             return None
         mixed, combined, normed, gate = hc_boundary_sm120(

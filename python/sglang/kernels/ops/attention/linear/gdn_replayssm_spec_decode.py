@@ -46,7 +46,25 @@ import triton.language as tl
 from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
 from sglang.srt.utils import is_gfx95_supported
 
+from sglang.kernels.arch import current_arch
+
 _IS_GFX95 = is_gfx95_supported()
+_IS_SM120_CACHE: bool | None = None
+
+
+def _is_sm120() -> bool:
+    global _IS_SM120_CACHE
+    if _IS_SM120_CACHE is None:
+        cuda = current_arch().cuda
+        if cuda is not None:
+            _IS_SM120_CACHE = cuda.capability[0] == 12
+        else:
+            _IS_SM120_CACHE = (
+                torch.cuda.is_available()
+                and not getattr(torch.version, "hip", None)
+                and torch.cuda.get_device_capability()[0] == 12
+            )
+    return _IS_SM120_CACHE
 
 
 @triton.jit
@@ -1209,6 +1227,24 @@ def gdn_replayssm_spec_decode(
         and v.shape[-1] == 128
     ):
         block_v, num_stages = 128, 1
+    elif (
+        _is_sm120()
+        and block_v == 64
+        and num_warps == 1
+        and nk == 2
+        and max_cache_len == 16
+        and max_spec_len == 8
+        and q.shape[-1] == 128
+        and v.shape[-1] == 128
+    ):
+        # Measured in CUDA graph on RTX 5090 D (SM120, 170 SMs, HV=32, K=V=128):
+        # 100% bit-exact (od=0, dd=0) vs (64, 1, 2, nk=2):
+        # B=1: (32, 2) 215->154 us/30L (-61 us); B=2: (32, 2) 215->166 us (-49 us);
+        # B=4: (64, 2) 222->178 us (-44 us); B=12: (64, 2) 325->308 us (-17 us).
+        if batch_size <= 2:
+            block_v, num_warps = 32, 2
+        else:
+            num_warps = 2
     if is_flush.dtype != torch.int8:
         is_flush = is_flush.to(torch.int8)
 

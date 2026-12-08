@@ -300,6 +300,11 @@ class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
     # token_slot_table translated to rows of the KV-shard scratch, during a
     # KV-sharded extend.
     kv_shard_slot_table: Optional[torch.Tensor] = None
+    # Cached layer-independent prefill tensors (computed once per extend forward).
+    prefill_cu_seqlens_q: Optional[torch.Tensor] = None
+    prefill_cu_seqlens_k: Optional[torch.Tensor] = None
+    prefill_sequence_lens_tensor: Optional[torch.Tensor] = None
+    prefill_req_indices_i32: Optional[torch.Tensor] = None
 
 
 class QSAMTPSharedSparseIndices:
@@ -983,6 +988,91 @@ class QwenSparseAttnBackend(AttentionBackend):
                             for v in view_iter
                         )
                 dense_prefill_shortcut = not is_fp4_pool
+        prefill_row_starts = None
+        prefill_row_ends = None
+        prefill_compressed_cu_seqlens = None
+        prefill_row_sequence_lengths = None
+        prefill_complete_blocks_sum = None
+        prefill_complete_blocks_max = None
+        prefill_dense_topk_indices = None
+        prefill_cu_seqlens_q = None
+        prefill_cu_seqlens_k = None
+        prefill_sequence_lens_tensor = None
+        prefill_req_indices_i32 = None
+        if (
+            not decode_like
+            and not self.should_reuse_mtp_sparse_indices(forward_batch)
+            and prefill_sequence_lengths_cpu is not None
+            and len(prefill_sequence_lengths_cpu) > 0
+            and forward_batch.extend_seq_lens is not None
+        ):
+            from sglang.srt.layers.attention.qsa.metadata import build_qsa_row_ranges
+
+            seq_lens_i32 = sequence_lengths.to(torch.int32)
+            prefill_cu_seqlens_q = F.pad(
+                forward_batch.extend_seq_lens.to(
+                    sequence_lengths.device, dtype=torch.int32
+                ).cumsum(0),
+                (1, 0),
+            ).contiguous()
+            prefill_sequence_lens_tensor = seq_lens_i32.contiguous()
+            prefill_cu_seqlens_k = F.pad(
+                prefill_sequence_lens_tensor.cumsum(0), (1, 0)
+            ).contiguous()
+            if forward_batch.req_pool_indices is not None:
+                prefill_req_indices_i32 = forward_batch.req_pool_indices.to(
+                    sequence_lengths.device, dtype=torch.int32
+                ).contiguous()
+            if not dense_prefill_shortcut and token_to_batch_idx.numel() > 0:
+                ratio = self.token_to_kv_pool.qsa_compress_ratio
+                max_seq_len_cpu = max(prefill_sequence_lengths_cpu)
+                dense_budget = self.qsa_profile.budget + ratio - 1
+                prefill_row_sequence_lengths = seq_lens_i32.index_select(
+                    0, token_to_batch_idx.long()
+                )
+                if (
+                    0 < max_seq_len_cpu <= dense_budget
+                    and not is_batch_invariant_mode_enabled()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    # All blocks fit inside block_topk: exact topk_indices are
+                    # purely positional & layer-independent. Compute once and
+                    # skip 10x compressed-key gather + TileLang MQA + TopK + expand.
+                    # Keep full dense_budget width so _breakable_qsa_indexer
+                    # bridge copies always match shape[1] across buckets/replays.
+                    cols = torch.arange(
+                        dense_budget,
+                        dtype=torch.int32,
+                        device=sequence_lengths.device,
+                    )
+                    limit = torch.minimum(
+                        ring_logical_positions.to(
+                            sequence_lengths.device, dtype=torch.int32
+                        )
+                        + 1,
+                        prefill_row_sequence_lengths,
+                    )
+                    prefill_dense_topk_indices = torch.where(
+                        cols.unsqueeze(0) < limit.unsqueeze(1),
+                        cols.unsqueeze(0),
+                        -1,
+                    ).contiguous()
+                else:
+                    complete_blocks = [
+                        int(length) // ratio for length in prefill_sequence_lengths_cpu
+                    ]
+                    prefill_complete_blocks_sum = sum(complete_blocks)
+                    prefill_complete_blocks_max = max(complete_blocks, default=0)
+                    (
+                        prefill_row_starts,
+                        prefill_row_ends,
+                        prefill_compressed_cu_seqlens,
+                    ) = build_qsa_row_ranges(
+                        seq_lens_i32,
+                        ring_logical_positions.to(sequence_lengths.device),
+                        token_to_batch_idx.to(sequence_lengths.device),
+                        ratio,
+                    )
         indexer_metadata = QSAIndexerMetadata(
             sequence_lengths=sequence_lengths,
             token_to_batch_idx=token_to_batch_idx,
@@ -1008,6 +1098,13 @@ class QwenSparseAttnBackend(AttentionBackend):
             ),
             prefill_sequence_lengths_cpu=prefill_sequence_lengths_cpu,
             dense_prefill_shortcut=dense_prefill_shortcut,
+            prefill_row_starts=prefill_row_starts,
+            prefill_row_ends=prefill_row_ends,
+            prefill_compressed_cu_seqlens=prefill_compressed_cu_seqlens,
+            prefill_row_sequence_lengths=prefill_row_sequence_lengths,
+            prefill_complete_blocks_sum=prefill_complete_blocks_sum,
+            prefill_complete_blocks_max=prefill_complete_blocks_max,
+            prefill_dense_topk_indices=prefill_dense_topk_indices,
         )
         return QwenSparseAttnMetadata(
             sequence_lengths=sequence_lengths,
@@ -1015,6 +1112,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             token_slot_table=token_slot_table,
             indexer_metadata=indexer_metadata,
             row_req_pool_indices=row_req_pool_indices,
+            prefill_cu_seqlens_q=prefill_cu_seqlens_q,
+            prefill_cu_seqlens_k=prefill_cu_seqlens_k,
+            prefill_sequence_lens_tensor=prefill_sequence_lens_tensor,
+            prefill_req_indices_i32=prefill_req_indices_i32,
         )
 
     def init_forward_metadata(self, forward_batch):
@@ -1848,10 +1949,18 @@ class QwenSparseAttnBackend(AttentionBackend):
         prefix_lens = [
             sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
         ]
-        cu_seqlens_q = F.pad(
-            forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
-            (1, 0),
-        ).contiguous()
+        metadata_cached = self.forward_metadata
+        if (
+            metadata_cached is not None
+            and metadata_cached.prefill_cu_seqlens_q is not None
+            and metadata_cached.prefill_cu_seqlens_q.device == q.device
+        ):
+            cu_seqlens_q = metadata_cached.prefill_cu_seqlens_q
+        else:
+            cu_seqlens_q = F.pad(
+                forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
+                (1, 0),
+            ).contiguous()
         fp4_kv = self._fp4_kv(layer.layer_id)
         if fp4_kv is not None and not save_kv_cache:
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
@@ -1949,18 +2058,36 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         # Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
-        sequence_lens_tensor = torch.tensor(
-            sequence_lens, dtype=torch.int32, device=q.device
-        )
-        cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
+        if (
+            metadata_cached is not None
+            and metadata_cached.prefill_sequence_lens_tensor is not None
+            and metadata_cached.prefill_cu_seqlens_k is not None
+            and metadata_cached.prefill_sequence_lens_tensor.device == q.device
+            and metadata_cached.prefill_sequence_lens_tensor.numel() == len(sequence_lens)
+        ):
+            sequence_lens_tensor = metadata_cached.prefill_sequence_lens_tensor
+            cu_seqlens_k = metadata_cached.prefill_cu_seqlens_k
+        else:
+            sequence_lens_tensor = torch.tensor(
+                sequence_lens, dtype=torch.int32, device=q.device
+            )
+            cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
         req_to_token = self.req_to_token_pool.req_to_token
         req_indices = forward_batch.req_pool_indices
+        req_indices_i32_cached = None
         if self._kv_shard_pool is not None:
             # The getters return the KV-shard scratch; address it by batch row.
             req_to_token = self._resolve_metadata(forward_batch).kv_shard_slot_table
             req_indices = torch.arange(
                 req_to_token.shape[0], dtype=req_indices.dtype, device=q.device
             )
+        elif (
+            metadata_cached is not None
+            and metadata_cached.prefill_req_indices_i32 is not None
+            and metadata_cached.prefill_req_indices_i32.device == q.device
+            and metadata_cached.prefill_req_indices_i32.numel() == req_indices.numel()
+        ):
+            req_indices_i32_cached = metadata_cached.prefill_req_indices_i32
         if fp4_kv is None:
             k_cache = pool.layer_router.read(layer.layer_id).key()
             v_cache = pool.layer_router.read(layer.layer_id).value()
@@ -1974,7 +2101,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                 q_contig = q.contiguous()
                 max_q = max(extend_lens, default=1)
                 req_indices_i32 = (
-                    req_indices[: len(sequence_lens)].to(torch.int32).contiguous()
+                    req_indices_i32_cached[: len(sequence_lens)].contiguous()
+                    if req_indices_i32_cached is not None
+                    else req_indices[: len(sequence_lens)].to(torch.int32).contiguous()
                 )
                 if can_use_sparse_gqa_paged_prefill_sm120(
                     q_contig,
@@ -2037,7 +2166,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                         cu_seqlens_q=cu_seqlens_q,
                         kv_lens=sequence_lens_tensor,
                         req_to_token=req_to_token,
-                        req_indices=req_indices,
+                        req_indices=(
+                            req_indices_i32_cached
+                            if req_indices_i32_cached is not None
+                            else req_indices
+                        ),
                         q_lens=extend_lens,
                         kv_lens_cpu=sequence_lens,
                         scale=layer.scaling,

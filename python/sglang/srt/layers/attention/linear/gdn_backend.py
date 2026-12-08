@@ -940,9 +940,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         if self.forward_metadata.has_mamba_track_mask:
             if getattr(self.forward_metadata, "mamba_track_mask_indices", None) is None:
-                self.forward_metadata.mamba_track_mask_indices = (
-                    forward_batch.mamba_track_mask.nonzero(as_tuple=True)[0]
-                )
+                mask_cpu = getattr(forward_batch, "mamba_prefill_track_mask_cpu", None)
+                if (
+                    mask_cpu is not None
+                    and len(mask_cpu) == forward_batch.mamba_track_mask.shape[0]
+                ):
+                    self.forward_metadata.mamba_track_mask_indices = torch.tensor(
+                        [i for i, flag in enumerate(mask_cpu) if flag],
+                        dtype=torch.int64,
+                        device=forward_batch.mamba_track_mask.device,
+                    )
+                else:
+                    self.forward_metadata.mamba_track_mask_indices = (
+                        forward_batch.mamba_track_mask.nonzero(as_tuple=True)[0]
+                    )
             self.forward_metadata.conv_states_mask_indices = (
                 forward_batch.mamba_track_indices[
                     self.forward_metadata.mamba_track_mask_indices
@@ -960,7 +971,25 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     use_host_metadata=self._has_cpu_prefill_track_metadata(
                         forward_batch
                     ),
+                    enable_direct_pool_checkpoints=bool(
+                        get_exec().mamba.enable_mamba_extra_buffer
+                    ),
                 )
+        if (
+            is_cuda()
+            and self.forward_metadata.mamba_cache_indices is not None
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        ):
+            self.forward_metadata.mamba_cache_indices_i32 = (
+                self.forward_metadata.mamba_cache_indices.to(torch.int32)
+            )
+            if forward_batch.extend_seq_lens_cpu:
+                cu = [0]
+                acc = 0
+                for sl in forward_batch.extend_seq_lens_cpu:
+                    acc += int(sl)
+                    cu.append(acc)
+                self.forward_metadata.extend_cu_seqlens_cpu = cu
         self._init_prefill_conv_block_table(forward_batch)
 
     def _init_prefill_conv_block_table(self, forward_batch: ForwardBatch) -> None:
@@ -1750,6 +1779,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     and getattr(forward_batch, "dp_local_start_pos", None) is None
                     and not self.prefill_graph_extend_active()
                 ),
+                state_indices_i32=(
+                    None
+                    if needs_state_gather
+                    else forward_metadata.mamba_cache_indices_i32
+                ),
+                state_checkpoint_indices=(
+                    None
+                    if needs_state_gather
+                    else forward_metadata.state_checkpoint_indices
+                ),
+                cu_seqlens_cpu=forward_metadata.extend_cu_seqlens_cpu,
             )
 
             if is_npu() and last_recurrent_state is not None:

@@ -840,6 +840,65 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
             )
 
 
+
+class _MarlinDraftLinear(nn.Module):
+    """Drop-in Marlin W8A16/W4A16 replacement for wide DFlash draft linears (e.g. gate_up_proj).
+
+    100% lossless at decode time because the target model always verifies every
+    proposed token. Frees half/three-quarters of BF16 weight VRAM before KV/graph
+    allocation and cuts DRAM-cold draft MLP latency on SM120.
+    """
+
+    def __init__(
+        self,
+        w_marlin: torch.Tensor,
+        sc_marlin: torch.Tensor,
+        qtype,
+        workspace: torch.Tensor,
+        n_orig: int,
+        n_pad: int,
+        size_k: int,
+        return_tuple: bool = True,
+    ) -> None:
+        super().__init__()
+        self.register_buffer("w_marlin", w_marlin, persistent=False)
+        self.register_buffer("sc_marlin", sc_marlin, persistent=False)
+        self.qtype = qtype
+        self.workspace = workspace
+        self.n_orig = int(n_orig)
+        self.n_pad = int(n_pad)
+        self.size_k = int(size_k)
+        self.in_features = self.size_k
+        self.out_features = self.n_orig
+        self.return_tuple = return_tuple
+
+    def forward(self, x: torch.Tensor):
+        from sglang.kernels.ops.gemm.gptq_marlin import gptq_marlin_gemm
+
+        h = x if x.dtype == torch.bfloat16 and x.is_contiguous() else x.to(torch.bfloat16).contiguous()
+        out = gptq_marlin_gemm(
+            a=h,
+            c=None,
+            b_q_weight=self.w_marlin,
+            b_scales=self.sc_marlin,
+            global_scale=None,
+            b_zeros=None,
+            g_idx=None,
+            perm=None,
+            workspace=self.workspace,
+            b_q_type=self.qtype,
+            size_m=int(h.shape[0]),
+            size_n=self.n_pad,
+            size_k=self.size_k,
+            is_k_full=True,
+            use_atomic_add=False,
+            use_fp32_reduce=True,
+        )
+        if self.n_pad != self.n_orig:
+            out = out[:, : self.n_orig]
+        return (out, None) if self.return_tuple else out
+
+
 class DFlashMLP(nn.Module):
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -1648,6 +1707,8 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        params_dict.clear()
+        del params_dict
         self.post_load_weights()
 
     def post_load_weights(self) -> None:
@@ -1655,6 +1716,73 @@ class DFlashDraftModel(nn.Module):
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
                 layer.self_attn.absorb_kv_b_proj()
+        self._maybe_quantize_draft_mlp_gate_up()
+
+    def _maybe_quantize_draft_mlp_gate_up(self) -> None:
+        """Quantize wide BF16 draft MLP gate_up_proj weights to Marlin FP8/INT4 on CUDA.
+
+        Only wide projections (N >= 8192, e.g. 12288x2048 -> 192 Marlin N-tiles)
+        saturate SM120 SMs across M=8..96 while freeing ~126-189 MiB VRAM before
+        KV pool and CUDA graph allocation.
+        """
+        if not _is_cuda or os.environ.get("SGLANG_DISABLE_DFLASH_SM120_OPTS", "0") == "1":
+            return
+        mode = os.environ.get("SGLANG_DFLASH_DRAFT_MLP_QUANT", "fp8").strip().lower()
+        if mode not in ("fp8", "int4"):
+            return
+        shared_ws = None
+        converted = 0
+        saved_bytes = 0
+        for layer in self.layers:
+            mlp = getattr(layer, "mlp", None)
+            proj = getattr(mlp, "gate_up_proj", None)
+            if proj is None or isinstance(proj, _MarlinDraftLinear):
+                continue
+            if getattr(proj, "tp_size", 1) != 1 or getattr(proj, "bias", None) is not None:
+                continue
+            if not isinstance(getattr(proj, "quant_method", None), UnquantizedLinearMethod):
+                continue
+            w = getattr(proj, "weight", None)
+            if (
+                w is None
+                or not w.is_cuda
+                or w.dtype != torch.bfloat16
+                or w.ndim != 2
+                or int(w.shape[0]) < 8192
+                or int(w.shape[0]) % 64 != 0
+                or int(w.shape[1]) % 128 != 0
+            ):
+                continue
+            orig_bytes = w.numel() * w.element_size()
+            w_m, sc_m, qtype, ws, n_orig, n_pad = _pack_marlin_draft_head(w.data, mode)
+            if shared_ws is None:
+                shared_ws = ws
+            else:
+                del ws
+            new_bytes = w_m.numel() * w_m.element_size() + sc_m.numel() * sc_m.element_size()
+            mlp.gate_up_proj = _MarlinDraftLinear(
+                w_marlin=w_m,
+                sc_marlin=sc_m,
+                qtype=qtype,
+                workspace=shared_ws,
+                n_orig=n_orig,
+                n_pad=n_pad,
+                size_k=int(w.shape[1]),
+                return_tuple=True,
+            )
+            del proj, w
+            converted += 1
+            saved_bytes += max(0, orig_bytes - new_bytes)
+        if converted > 0:
+            torch.cuda.empty_cache()
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "DFLASH quantized %d wide draft MLP gate_up_proj layers to Marlin %s "
+                    "(saved %.1f MiB VRAM).",
+                    converted,
+                    mode,
+                    saved_bytes / (1 << 20),
+                )
 
 
 class DFlashLagunaAttention(DFlashAttention):

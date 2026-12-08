@@ -22,7 +22,8 @@ AuxAppendFn = Callable[
 
 class DFlashAuxGraphRunner:
     """Pre-captured CUDA graphs for DFLASH decode draft-KV materialization,
-    one graph per decode batch-size bucket (adapted from SGLang PR #55462)."""
+    supporting one or more verify widths sharing the same static buffers and
+    graph memory pool (adapted from SGLang PR #55462 + PR #55442)."""
 
     def __init__(
         self,
@@ -34,12 +35,17 @@ class DFlashAuxGraphRunner:
         hidden_dtype: torch.dtype,
         device: torch.device,
         batched_small_copy: bool = False,
+        extra_widths: Sequence[int] = (),
     ):
         self.capture_bs = sorted(set(int(bs) for bs in capture_bs))
         if not self.capture_bs or self.capture_bs[0] < 1:
             raise ValueError(f"DFLASH aux graph buckets must be positive: {capture_bs}")
         self.max_bs = self.capture_bs[-1]
         self.block_size = int(block_size)
+        self.capture_widths = sorted(
+            {self.block_size, *(int(w) for w in extra_widths if 1 <= int(w) <= self.block_size)},
+            reverse=True,
+        )
         self.hidden_width = int(hidden_width)
         self.hidden_dtype = hidden_dtype
         self.device = device
@@ -53,17 +59,17 @@ class DFlashAuxGraphRunner:
         self.cache_loc = torch.zeros((rows,), dtype=torch.int64, device=device)
         self.positions = torch.zeros((rows,), dtype=torch.int64, device=device)
         self.commit_lens = torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
-        self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
         self._pool = None
 
-    def _run(self, bs: int) -> None:
-        rows = bs * self.block_size
+    def _run(self, bs: int, width: int) -> None:
+        rows = bs * width
         cache_loc = self.cache_loc[:rows]
         self._append(
             self.hidden[:rows],
             cache_loc,
             self.positions[:rows],
-            cache_loc.view(bs, self.block_size),
+            cache_loc.view(bs, width),
             self.commit_lens[:bs],
         )
 
@@ -72,24 +78,29 @@ class DFlashAuxGraphRunner:
         self._pool = torch.cuda.graph_pool_handle()
         stream = torch.cuda.Stream(device=self.device)
         current = torch.cuda.current_stream(self.device)
-        # Largest first so smaller buckets share the pool allocations.
-        for bs in reversed(self.capture_bs):
-            stream.wait_stream(current)
-            with torch.cuda.stream(stream):
-                self._run(bs)
-            current.wait_stream(stream)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._pool, stream=stream):
-                self._run(bs)
-            current.wait_stream(stream)
-            self.graphs[bs] = graph
+        # Largest width & batch first so smaller buckets share the pool allocations.
+        for width in self.capture_widths:
+            for bs in reversed(self.capture_bs):
+                stream.wait_stream(current)
+                with torch.cuda.stream(stream):
+                    self._run(bs, width)
+                current.wait_stream(stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=self._pool, stream=stream):
+                    self._run(bs, width)
+                current.wait_stream(stream)
+                self.graphs[(width, bs)] = graph
 
     def can_run_graph(self, bs: int, target_hidden: torch.Tensor) -> bool:
-        return (
-            0 < bs <= self.max_bs
-            and target_hidden.shape == (bs * self.block_size, self.hidden_width)
-            and target_hidden.dtype == self.hidden_dtype
-        )
+        if not (0 < bs <= self.max_bs and target_hidden.dtype == self.hidden_dtype):
+            return False
+        if target_hidden.ndim != 2 or target_hidden.shape[1] != self.hidden_width:
+            return False
+        rows = int(target_hidden.shape[0])
+        if rows % bs != 0:
+            return False
+        width = rows // bs
+        return (width, self.bucket_for(bs)) in self.graphs
 
     def bucket_for(self, bs: int) -> int:
         return self.capture_bs[bisect.bisect_left(self.capture_bs, bs)]
@@ -105,7 +116,8 @@ class DFlashAuxGraphRunner:
         """Copy live batch tensors into static buffers and return the graph."""
         bs = int(commit_lens.shape[0])
         bucket = self.bucket_for(bs)
-        rows = bs * self.block_size
+        rows = int(target_hidden.shape[0])
+        width = rows // bs
         small_dsts = [
             self.cache_loc[:rows],
             self.positions[:rows],
@@ -119,4 +131,4 @@ class DFlashAuxGraphRunner:
         if bs < bucket:
             # Padding rows have commit_lens=0 so store_prefix writes nothing for them.
             self.commit_lens[bs:bucket].zero_()
-        return self.graphs[bucket]
+        return self.graphs[(width, bucket)]

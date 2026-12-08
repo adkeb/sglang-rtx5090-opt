@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM120 fused gated hyper-connection layer boundary (M = 1..64 rows, inline Split-K 520 CTAs)."""
+"""Wave-3 SM120 fused gated hyper-connection boundary (ALL M >= 1: zero-atomic decode + fused TC prefill)."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import torch.nn.functional as F
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.ops.gemm.hc_mix_sm120 import _aligned_bf16
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -16,40 +19,67 @@ _STREAMS = 4
 _HIDDEN = 2048
 _WIDTH = _STREAMS * _HIDDEN
 _RANK = 256
-_PARTIAL_COLS = _RANK + _STREAMS
-_DOWN_SPLIT_K = 8
-_NUM_COUNTERS = _RANK // 4 + 1  # 65
-_MAX_ROWS = 64
-
-_COUNTERS_CACHE: dict[int, torch.Tensor] = {}
+_MAX_DECODE_ROWS = 24
+_FUSED_UP_GEMM_MIN_ROWS = 128
 
 
-def _get_counters(device: torch.device) -> torch.Tensor:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    buf = _COUNTERS_CACHE.get(idx)
-    if buf is None:
-        # Must not cache a graph-private allocation created inside CUDA graph capture;
-        # normal path allocates once during warmup and self-resets to 0 every launch.
-        if torch.cuda.is_current_stream_capturing():
-            return torch.zeros((_NUM_COUNTERS,), dtype=torch.int32, device=device)
-        buf = torch.zeros((_NUM_COUNTERS,), dtype=torch.int32, device=device)
-        _COUNTERS_CACHE[idx] = buf
-    return buf
+def can_use_hc_boundary_sm120(
+    hyper_input: torch.Tensor,
+    down: torch.Tensor,
+    up: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    norm_weight: Optional[torch.Tensor] = None,
+) -> bool:
+    """Return whether SM120 fused HC boundary supports these operands (ALL M >= 1)."""
+    if not (
+        hyper_input.is_cuda
+        and current_arch().is_sm(12, 0)
+        and not torch.compiler.is_compiling()
+        and hc_count == _STREAMS
+        and hidden_size == _HIDDEN
+        and hyper_input.ndim == 2
+        and hyper_input.shape[0] >= 1
+    ):
+        return False
+    rows = hyper_input.shape[0]
+    if not (
+        hyper_input.device == down.device == up.device
+        and _aligned_bf16(hyper_input, (rows, _WIDTH))
+        and _aligned_bf16(down, (_RANK, _WIDTH))
+        and _aligned_bf16(up, (_WIDTH, _RANK))
+    ):
+        return False
+    if norm_weight is not None and not (
+        norm_weight.device == hyper_input.device
+        and _aligned_bf16(norm_weight, (_WIDTH,))
+    ):
+        return False
+    return True
 
 
 @cache_once
 def _module() -> Module:
-    mod = load_jit(
+    return load_jit(
         "hc_boundary_sm120",
         cuda_files=["gemm/hc_boundary_sm120.cuh"],
         cuda_wrappers=[
             ("hc_boundary", "sglang::hc_boundary_sm120::hc_boundary"),
             ("hc_boundary_apply", "sglang::hc_boundary_sm120::hc_boundary_apply"),
+            (
+                "hc_prefill_combine_norm_gate",
+                "sglang::hc_boundary_sm120::hc_prefill_combine_norm_gate",
+            ),
+            (
+                "hc_prefill_up_mix_gemm",
+                "sglang::hc_boundary_sm120::hc_prefill_up_mix_gemm",
+            ),
+            (
+                "hc_prefill_up_mix_reduce",
+                "sglang::hc_boundary_sm120::hc_prefill_up_mix_reduce",
+            ),
         ],
     )
-    if torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
-        _get_counters(torch.device("cuda", torch.cuda.current_device()))
-    return mod
 
 
 def hc_boundary_sm120(
@@ -66,11 +96,6 @@ def hc_boundary_sm120(
     rows = x.shape[0]
     normed = torch.empty_like(x)
     mixed = x.new_empty((rows, _HIDDEN))
-    t = x.new_empty((rows, _RANK))
-    partials = torch.empty(
-        (_DOWN_SPLIT_K, rows, _PARTIAL_COLS), dtype=torch.float32, device=x.device
-    )
-    counters = _get_counters(x.device)
     gate = (
         torch.empty((rows, _STREAMS), dtype=torch.float32, device=x.device)
         if inject is not None
@@ -82,6 +107,33 @@ def hc_boundary_sm120(
             x_out = torch.empty_like(x)
     else:
         y, gate_in, x_out = x, x, x
+
+    if rows > _MAX_DECODE_ROWS:
+        mod = _module()
+        mod.hc_prefill_combine_norm_gate(
+            x,
+            y,
+            gate_in,
+            x_out,
+            norm_weight,
+            inject if inject is not None else down,
+            normed,
+            gate if gate is not None else normed,
+            float(eps),
+            int(combine is not None),
+            int(inject is not None),
+        )
+        t = F.linear(normed, down)
+        t.mul_(1.0 / _STREAMS)
+        F.silu(t, inplace=True)
+        if rows >= _FUSED_UP_GEMM_MIN_ROWS:
+            mod.hc_prefill_up_mix_gemm(t, up, normed, mixed)
+        else:
+            up_out = F.linear(t, up)
+            mod.hc_prefill_up_mix_reduce(up_out, normed, mixed)
+        return mixed, x_out, normed, gate
+
+    t = x.new_empty((rows, _RANK))
     _module().hc_boundary(
         x,
         y,
@@ -93,8 +145,6 @@ def hc_boundary_sm120(
         inject if inject is not None else down,
         normed,
         t,
-        partials,
-        counters,
         gate if gate is not None else normed,
         mixed,
         float(eps),

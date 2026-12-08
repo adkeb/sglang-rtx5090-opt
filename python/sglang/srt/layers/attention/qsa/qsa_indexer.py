@@ -455,13 +455,12 @@ class QSAIndexer(MultiPlatformOp):
         top-k reads only each row's own section and returns indices relative to
         the row's start either way."""
         rows = q.shape[0]
-        output = torch.empty(
-            (rows, self.token_topk + self.compress_ratio - 1),
-            dtype=torch.int32,
-            device=q.device,
-        )
         if rows == 0:
-            return output
+            return torch.empty(
+                (0, self.token_topk + self.compress_ratio - 1),
+                dtype=torch.int32,
+                device=q.device,
+            )
 
         relative = (
             not _is_npu
@@ -474,6 +473,16 @@ class QSAIndexer(MultiPlatformOp):
             rows,
             max_row_keys if relative else compressed_keys.shape[0],
             q.shape[1],
+        )
+        single_chunk = row_chunk_size >= rows
+        output = (
+            None
+            if single_chunk
+            else torch.empty(
+                (rows, self.token_topk + self.compress_ratio - 1),
+                dtype=torch.int32,
+                device=q.device,
+            )
         )
         for row_start in range(0, rows, row_chunk_size):
             row_end = min(row_start + row_chunk_size, rows)
@@ -528,6 +537,8 @@ class QSAIndexer(MultiPlatformOp):
                 compress_ratio=self.compress_ratio,
                 token_topk=self.token_topk,
             )
+            if single_chunk:
+                return selected
             output[chunk_slice].copy_(selected)
             del logits, block_indices, selected
         return output
@@ -793,14 +804,21 @@ class QSAIndexer(MultiPlatformOp):
             return torch.empty(
                 (num_valid_tokens, 0), dtype=torch.int32, device=q.device
             )
+        prefill_dense_topk = getattr(
+            indexer_metadata, "prefill_dense_topk_indices", None
+        )
+        if prefill_dense_topk is not None:
+            return prefill_dense_topk
 
         compressed_keys, row_starts, row_ends, sequence_lengths = (
             indexer_metadata.get_prefill_mqa_inputs(self.layer_id, logical_positions)
         )
-        query_sequence_ids = indexer_metadata.get_token_to_batch_idx()
-        row_sequence_lengths = sequence_lengths.index_select(
-            0, query_sequence_ids.long()
-        )
+        row_sequence_lengths = indexer_metadata.prefill_row_sequence_lengths
+        if row_sequence_lengths is None:
+            query_sequence_ids = indexer_metadata.get_token_to_batch_idx()
+            row_sequence_lengths = sequence_lengths.index_select(
+                0, query_sequence_ids.long()
+            )
         return self.select_prefill_tokens(
             q,
             compressed_keys,

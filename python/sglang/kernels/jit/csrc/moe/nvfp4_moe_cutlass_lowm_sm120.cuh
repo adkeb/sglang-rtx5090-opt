@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// SM120 Native NVFP4 (mxf4nvf4.block_scale m16n8k64) Low-M MoE for 1..8 tokens
+// Wave-3 Pareto-Optimal SM120 Hybrid Low-M NVFP4 MoE (ZERO extra VRAM!):
+//   - M = 1 & M = 9..32: Native SM120 W4A4 (mxf4nvf4 m16n8k64, 4x FP4 TC throughput)
+//   - M = 2..8 (DFlash2 verify): Exact W4A16 BF16-act (m16n8k16, full Marlin accept_len!)
 // directly consuming canonical FlashInfer CUTLASS NVFP4 weights (ZERO extra VRAM!):
 //   - w13: [E, 2*512, 2048/2] uint8 in [Up, Gate] row order
 //   - s13: swizzled UE4M3 blockscales (sf_index<128>)
@@ -152,6 +154,121 @@ __device__ __forceinline__ void load_a_frag(
                : "r"(addr)
                : "memory");
 }
+
+// W4A16 scaling constants:
+//   E2M1 nibble -> bf16(val * 2^-126); UE4M3 scale -> bf16(sf * 2^+112).
+//   Product = bf16(val * sf * 2^-14), exact across all E2M1/UE4M3 values incl. subnormals;
+//   unscaled by 2^+14 at epilogue!
+constexpr float kScaleToBf16 = 0x1p+112f;
+constexpr float kEpilogueUnscale = 0x1p+14f;
+
+__device__ __forceinline__ uint32_t bf16x2_mul(uint32_t a, uint32_t b) {
+  __nv_bfloat162 r = __hmul2(*reinterpret_cast<__nv_bfloat162*>(&a), *reinterpret_cast<__nv_bfloat162*>(&b));
+  return *reinterpret_cast<uint32_t*>(&r);
+}
+
+// Branchless UE4M3 blockscale byte -> bf16x2(float(sf) * 2^112) (exact for ALL 256 FP8 values incl. subnormals).
+__device__ __forceinline__ uint32_t fp8_scale_to_bf16x2(uint8_t raw) {
+  __nv_fp8_e4m3 f;
+  f.__x = raw;
+  __nv_bfloat16 b = __float2bfloat16_rn(static_cast<float>(f) * kScaleToBf16);
+  __nv_bfloat162 b2 = __bfloat162bfloat162(b);
+  return *reinterpret_cast<uint32_t*>(&b2);
+}
+
+// Unpack 1 byte (low nibble = even K, high nibble = odd K) -> bf16x2(w_even, w_odd) * 2^-14.
+__device__ __forceinline__ uint32_t e2m1x2_to_bf16x2_scaled(uint8_t byte_val, uint32_t s_bf16x2) {
+  uint32_t const u = static_cast<uint32_t>(byte_val);
+  uint32_t const lo = ((u & 0x08u) << 12) | ((u & 0x07u) << 6);
+  uint32_t const hi = ((u & 0x80u) << 24) | ((u & 0x70u) << 18);
+  return bf16x2_mul(lo | hi, s_bf16x2);
+}
+
+__device__ __forceinline__ void mma_bf16(
+    float& d0,
+    float& d1,
+    float& d2,
+    float& d3,
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t a2,
+    uint32_t a3,
+    uint32_t b0,
+    uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t ldg_u32_nc(const void* ptr) {
+  uint32_t r;
+  asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(r) : "l"(ptr));
+  return r;
+}
+
+__device__ __forceinline__ void load_scales4(
+    uint32_t (&sc_lo)[4],
+    uint32_t (&sc_hi)[4],
+    const uint8_t* s_exp,
+    uint32_t s_row_lo,
+    uint32_t s_row_hi,
+    uint32_t k_chunk) {
+#pragma unroll
+  for (uint32_t sub64 = 0; sub64 < 4; ++sub64) {
+    uint32_t const sf_off = (k_chunk * 4u + sub64) * 512u;
+    sc_lo[sub64] = ldg_u32_nc(s_exp + s_row_lo + sf_off);
+    sc_hi[sub64] = ldg_u32_nc(s_exp + s_row_hi + sf_off);
+  }
+}
+
+// Compute 16 rows x 8 cols (tokens) x 256 K BF16 MMA from staged FP4 weights + preloaded UE4M3 scales.
+// Uses bank-conflict-free byte loads from `ws` (stride 144B -> 8 distinct banks across g=0..7, broadcast across t=0..3).
+template <bool USE_CG>
+__device__ __forceinline__ void mma_w16x256_bf16(
+    float& d0,
+    float& d1,
+    float& d2,
+    float& d3,
+    const uint8_t* ws,
+    const uint32_t (&sc_lo)[4],
+    const uint32_t (&sc_hi)[4],
+    const __nv_bfloat16* x_tok_ptr,
+    bool tok_valid,
+    int g,
+    int t) {
+  const uint8_t* ws_lo = ws + g * 144 + t;
+  const uint8_t* ws_hi = ws + (g + 8) * 144 + t;
+#pragma unroll
+  for (uint32_t sub64 = 0; sub64 < 4; ++sub64) {
+    uint32_t const slo = sc_lo[sub64];
+    uint32_t const shi = sc_hi[sub64];
+#pragma unroll
+    for (uint32_t sub16 = 0; sub16 < 4; ++sub16) {
+      uint32_t const s0 = fp8_scale_to_bf16x2(static_cast<uint8_t>(slo >> (8u * sub16)));
+      uint32_t const s1 = fp8_scale_to_bf16x2(static_cast<uint8_t>(shi >> (8u * sub16)));
+      uint32_t const woff = sub64 * 32u + sub16 * 8u;
+      uint32_t const a0 = e2m1x2_to_bf16x2_scaled(ws_lo[woff], s0);
+      uint32_t const a1 = e2m1x2_to_bf16x2_scaled(ws_hi[woff], s1);
+      uint32_t const a2 = e2m1x2_to_bf16x2_scaled(ws_lo[woff + 4u], s0);
+      uint32_t const a3 = e2m1x2_to_bf16x2_scaled(ws_hi[woff + 4u], s1);
+      uint32_t const k_off = sub64 * 64u + sub16 * 16u;
+      uint32_t b0 = 0u, b1 = 0u;
+      if (tok_valid) {
+        if constexpr (USE_CG) {
+          b0 = __ldcg(reinterpret_cast<const unsigned int*>(x_tok_ptr + k_off));
+          b1 = __ldcg(reinterpret_cast<const unsigned int*>(x_tok_ptr + k_off + 8u));
+        } else {
+          b0 = *reinterpret_cast<const uint32_t*>(x_tok_ptr + k_off);
+          b1 = *reinterpret_cast<const uint32_t*>(x_tok_ptr + k_off + 8u);
+        }
+      }
+      mma_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+    }
+  }
+}
+
 
 __device__ __forceinline__ float bf16_round(float v) {
   return __bfloat162float(__float2bfloat16_rn(v));
@@ -734,6 +851,201 @@ __global__ void __launch_bounds__(128) fc2_dedup_kernel(
   }
 }
 
+// ======================== M = 2..w4a16_max_m W4A16 BF16-Act Dedup Path ========================
+
+// Grid = slots * 32 CTAs, 4 warps/CTA (128 threads, ONLY 18.4 KB smem -> 20 warps/SM!).
+// Zero x-quantization, zero xq/xs smem, reads BF16 x directly & writes BF16 act directly!
+__global__ void __launch_bounds__(128) fc1_dedup_w4a16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const Routing* __restrict__ r,
+    const uint8_t* __restrict__ w13,
+    const uint8_t* __restrict__ s13,
+    const float* __restrict__ a1_inv,
+    const float* __restrict__ g1_alphas,
+    __nv_bfloat16* __restrict__ act,
+    int a1_stride) {
+  union Smem {
+    struct {
+      __align__(16) uint8_t ws[4][2][2304];  // 18.4 KB double-buffered [warp][stage]
+    } w;
+    struct {
+      float red_u[4][kSlotCap][16];          // 2 KB
+      float red_g[4][kSlotCap][16];          // 2 KB
+    } r;
+  };
+  __shared__ Smem smem;
+
+  int const tid = threadIdx.x;
+  int const warp = tid >> 5;
+  int const lane = tid & 31;
+  int const g = lane >> 2;
+  int const t = lane & 3;
+
+  device::PDLWaitPrimary<true>();
+  int const slot = blockIdx.x / kM1Fc1Pairs;
+  if (slot >= r->slots) return;
+  device::PDLTriggerSecondary<true>();
+  int const tile16 = blockIdx.x % kM1Fc1Pairs;
+  int const expert = r->expert[slot];
+  int const count = r->count[slot];
+
+  uint32_t const row_up = tile16 * 16u;
+  uint32_t const row_gate = kInter + row_up;
+  const uint8_t* w_exp = w13 + static_cast<size_t>(expert) * (2 * kInter) * (kHidden / 2);
+  const uint8_t* s_exp = s13 + static_cast<size_t>(expert) * (2 * kInter) * (kHidden / 16);
+
+  uint32_t const kc0 = warp * 2u;
+  cp_async_w16x256<kHidden>(smem.w.ws[warp][0], w_exp, row_up, kc0, lane);
+  cp_async_w16x256<kHidden>(smem.w.ws[warp][1], w_exp, row_gate, kc0, lane);
+
+  uint32_t const s_up_lo = sf_row_base<kHidden / 16>(row_up + g);
+  uint32_t const s_up_hi = sf_row_base<kHidden / 16>(row_up + g + 8);
+  uint32_t const s_gt_lo = sf_row_base<kHidden / 16>(row_gate + g);
+  uint32_t const s_gt_hi = sf_row_base<kHidden / 16>(row_gate + g + 8);
+  uint32_t sc_u0_lo[4], sc_u0_hi[4], sc_g0_lo[4], sc_g0_hi[4];
+  load_scales4(sc_u0_lo, sc_u0_hi, s_exp, s_up_lo, s_up_hi, kc0);
+  load_scales4(sc_g0_lo, sc_g0_hi, s_exp, s_gt_lo, s_gt_hi, kc0);
+  bool const tok_valid = g < count;
+  int const tok_id = tok_valid ? (r->route[slot][g] / kTopK) : 0;
+  const __nv_bfloat16* x_ptr0 = x + static_cast<int64_t>(tok_id) * kHidden + kc0 * 256 + 2 * t;
+  const __nv_bfloat16* x_ptr1 = x_ptr0 + 256;
+
+  float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
+  float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
+
+  // Step 0: Up(kc0)
+  asm volatile("cp.async.wait_group 1;" ::: "memory");
+  __syncwarp();
+  mma_w16x256_bf16<false>(u0, u1, u2, u3, smem.w.ws[warp][0], sc_u0_lo, sc_u0_hi, x_ptr0, tok_valid, g, t);
+  __syncwarp();
+  cp_async_w16x256<kHidden>(smem.w.ws[warp][0], w_exp, row_up, kc0 + 1u, lane);
+  load_scales4(sc_u0_lo, sc_u0_hi, s_exp, s_up_lo, s_up_hi, kc0 + 1u);
+
+  // Step 1: Gate(kc0)
+  asm volatile("cp.async.wait_group 1;" ::: "memory");
+  __syncwarp();
+  mma_w16x256_bf16<false>(g0, g1, g2, g3, smem.w.ws[warp][1], sc_g0_lo, sc_g0_hi, x_ptr0, tok_valid, g, t);
+  __syncwarp();
+  cp_async_w16x256<kHidden>(smem.w.ws[warp][1], w_exp, row_gate, kc0 + 1u, lane);
+  load_scales4(sc_g0_lo, sc_g0_hi, s_exp, s_gt_lo, s_gt_hi, kc0 + 1u);
+
+  // Step 2: Up(kc0+1)
+  asm volatile("cp.async.wait_group 1;" ::: "memory");
+  __syncwarp();
+  mma_w16x256_bf16<false>(u0, u1, u2, u3, smem.w.ws[warp][0], sc_u0_lo, sc_u0_hi, x_ptr1, tok_valid, g, t);
+
+  // Step 3: Gate(kc0+1)
+  asm volatile("cp.async.wait_group 0;" ::: "memory");
+  __syncwarp();
+  mma_w16x256_bf16<false>(g0, g1, g2, g3, smem.w.ws[warp][1], sc_g0_lo, sc_g0_hi, x_ptr1, tok_valid, g, t);
+  __syncthreads();  // Wait before reusing union smem.r!
+
+  int const tok0 = 2 * t;
+  int const tok1 = 2 * t + 1;
+  if (tok0 < count) {
+    smem.r.red_u[warp][tok0][g] = u0;
+    smem.r.red_u[warp][tok0][g + 8] = u2;
+    smem.r.red_g[warp][tok0][g] = g0;
+    smem.r.red_g[warp][tok0][g + 8] = g2;
+  }
+  if (tok1 < count) {
+    smem.r.red_u[warp][tok1][g] = u1;
+    smem.r.red_u[warp][tok1][g + 8] = u3;
+    smem.r.red_g[warp][tok1][g] = g1;
+    smem.r.red_g[warp][tok1][g + 8] = g3;
+  }
+  __syncthreads();
+
+  if (tid < count * 16) {
+    int const tok = tid >> 4;
+    int const n = tid & 15;
+    int const rt = r->route[slot][tok];
+    float const w_scale2 = g1_alphas[expert] * a1_inv[expert * a1_stride] * kEpilogueUnscale;
+    float const usum = __fadd_rn(
+        __fadd_rn(smem.r.red_u[0][tok][n], smem.r.red_u[1][tok][n]),
+        __fadd_rn(smem.r.red_u[2][tok][n], smem.r.red_u[3][tok][n]));
+    float const gsum = __fadd_rn(
+        __fadd_rn(smem.r.red_g[0][tok][n], smem.r.red_g[1][tok][n]),
+        __fadd_rn(smem.r.red_g[2][tok][n], smem.r.red_g[3][tok][n]));
+    float const uv = bf16_round(usum * w_scale2);
+    float const gv = bf16_round(gsum * w_scale2);
+    act[static_cast<int64_t>(rt) * kInter + row_up + n] = __float2bfloat16_rn((gv / (1.0f + expf(-gv))) * uv);
+  }
+}
+
+// Grid = slots * 32 CTAs, 4 warps/CTA (128 threads, 18.4 KB smem -> 20 warps/SM!).
+// Zero inter-warp smem reduction, zero __syncthreads(), empty slots exit BEFORE PDLWaitPrimary!
+__global__ void __launch_bounds__(128) fc2_dedup_w4a16_kernel(
+    const __nv_bfloat16* __restrict__ act,
+    const Routing* __restrict__ r,
+    const float* __restrict__ topk_weights,
+    const uint8_t* __restrict__ w2,
+    const uint8_t* __restrict__ s2,
+    const float* __restrict__ a2_inv,
+    const float* __restrict__ g2_alphas,
+    __nv_bfloat16* __restrict__ routed,
+    int a2_stride) {
+  __shared__ __align__(16) uint8_t ws[4][2][2304];  // 18.4 KB [warp][k_half]
+
+  int const tid = threadIdx.x;
+  int const warp = tid >> 5;
+  int const lane = tid & 31;
+  int const g = lane >> 2;
+  int const t = lane & 3;
+
+  int const slot = blockIdx.x / 32;
+  if (slot >= r->slots) return;
+  int const tile64 = blockIdx.x % 32;
+  int const expert = r->expert[slot];
+  int const count = r->count[slot];
+
+  uint32_t const row0 = tile64 * 64u + warp * 16u;
+  const uint8_t* w_exp = w2 + static_cast<size_t>(expert) * kHidden * (kInter / 2);
+  const uint8_t* s_exp = s2 + static_cast<size_t>(expert) * kHidden * (kInter / 16);
+
+  uint32_t const s_lo = sf_row_base<kInter / 16>(row0 + g);
+  uint32_t const s_hi = sf_row_base<kInter / 16>(row0 + g + 8);
+  uint32_t sc0_lo[4], sc0_hi[4], sc1_lo[4], sc1_hi[4];
+  cp_async_w16x256<kInter>(ws[warp][0], w_exp, row0, 0u, lane);
+  cp_async_w16x256<kInter>(ws[warp][1], w_exp, row0, 1u, lane);
+  load_scales4(sc0_lo, sc0_hi, s_exp, s_lo, s_hi, 0u);
+  load_scales4(sc1_lo, sc1_hi, s_exp, s_lo, s_hi, 1u);
+  device::PDLWaitPrimary<true>();
+  device::PDLTriggerSecondary<true>();
+
+  bool const tok_valid = g < count;
+  int const rt_g = tok_valid ? r->route[slot][g] : 0;
+  const __nv_bfloat16* a_ptr0 = act + static_cast<int64_t>(rt_g) * kInter + 2 * t;
+  const __nv_bfloat16* a_ptr1 = a_ptr0 + 256;
+
+  float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+
+  asm volatile("cp.async.wait_group 1;" ::: "memory");
+  __syncwarp();
+  mma_w16x256_bf16<true>(d0, d1, d2, d3, ws[warp][0], sc0_lo, sc0_hi, a_ptr0, tok_valid, g, t);
+
+  asm volatile("cp.async.wait_group 0;" ::: "memory");
+  __syncwarp();
+  mma_w16x256_bf16<true>(d0, d1, d2, d3, ws[warp][1], sc1_lo, sc1_hi, a_ptr1, tok_valid, g, t);
+
+  float const w_scale2 = g2_alphas[expert] * a2_inv[expert * a2_stride] * kEpilogueUnscale;
+  int const tok0 = 2 * t;
+  int const tok1 = 2 * t + 1;
+  if (tok0 < count) {
+    int const rt = r->route[slot][tok0];
+    float const tw = topk_weights[rt];
+    routed[static_cast<int64_t>(rt) * kHidden + row0 + g] = __float2bfloat16_rn(bf16_round(d0 * w_scale2) * tw);
+    routed[static_cast<int64_t>(rt) * kHidden + row0 + g + 8] = __float2bfloat16_rn(bf16_round(d2 * w_scale2) * tw);
+  }
+  if (tok1 < count) {
+    int const rt = r->route[slot][tok1];
+    float const tw = topk_weights[rt];
+    routed[static_cast<int64_t>(rt) * kHidden + row0 + g] = __float2bfloat16_rn(bf16_round(d1 * w_scale2) * tw);
+    routed[static_cast<int64_t>(rt) * kHidden + row0 + g + 8] = __float2bfloat16_rn(bf16_round(d3 * w_scale2) * tw);
+  }
+}
+
+
 // ======================== Sum + Optional Fused Shared Gate Kernel ========================
 
 template <bool HAS_SHARED>
@@ -814,7 +1126,8 @@ inline void run_compute(
     tvm::ffi::TensorView routed,
     tvm::ffi::TensorView routing_buf,
     tvm::ffi::TensorView counters,
-    int64_t max_slots) {
+    int64_t max_slots,
+    int64_t w4a16_max_m) {
   using namespace host;
   auto M = SymbolicSize{"tokens"};
   auto device = SymbolicDevice{};
@@ -880,10 +1193,18 @@ inline void run_compute(
   auto* rbuf = static_cast<Routing*>(routing_buf.data_ptr());
   LaunchKernel(1, 256, dev)
       .enable_pdl(true)(build_routing_kernel, ids, rbuf, tokens * kTopK, num_experts);
-  LaunchKernel(slots * kM1Fc1Pairs, 128, dev)
-      .enable_pdl(true)(fc1_dedup_kernel, xp, rbuf, w13p, s13p, a1p, g1p, a2p, zp, zsp, a1_stride, a2_stride);
-  LaunchKernel(slots * 32, 128, dev)
-      .enable_pdl(true)(fc2_dedup_kernel, zp, zsp, rbuf, tw, w2p, s2p, g2p, routedp);
+  if (tokens <= w4a16_max_m) {
+    auto* actp = static_cast<__nv_bfloat16*>(z.data_ptr());
+    LaunchKernel(slots * kM1Fc1Pairs, 128, dev)
+        .enable_pdl(true)(fc1_dedup_w4a16_kernel, xp, rbuf, w13p, s13p, a1p, g1p, actp, a1_stride);
+    LaunchKernel(slots * 32, 128, dev)
+        .enable_pdl(true)(fc2_dedup_w4a16_kernel, actp, rbuf, tw, w2p, s2p, a2p, g2p, routedp, a2_stride);
+  } else {
+    LaunchKernel(slots * kM1Fc1Pairs, 128, dev)
+        .enable_pdl(true)(fc1_dedup_kernel, xp, rbuf, w13p, s13p, a1p, g1p, a2p, zp, zsp, a1_stride, a2_stride);
+    LaunchKernel(slots * 32, 128, dev)
+        .enable_pdl(true)(fc2_dedup_kernel, zp, zsp, rbuf, tw, w2p, s2p, g2p, routedp);
+  }
 }
 
 inline void run_sum(
@@ -957,9 +1278,10 @@ inline void run(
     tvm::ffi::TensorView routing_buf,
     tvm::ffi::TensorView counters,
     tvm::ffi::TensorView out,
-    int64_t max_slots) {
+    int64_t max_slots,
+    int64_t w4a16_max_m) {
   run_compute(
-      x, topk_ids, topk_weights, w13, s13, a1_inv, g1_alphas, w2, s2, a2_inv, g2_alphas, z, zs, routed, routing_buf, counters, max_slots);
+      x, topk_ids, topk_weights, w13, s13, a1_inv, g1_alphas, w2, s2, a2_inv, g2_alphas, z, zs, routed, routing_buf, counters, max_slots, w4a16_max_m);
   run_sum(x, topk_ids, routed, out, w13.size(0));
 }
 

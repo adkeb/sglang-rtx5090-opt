@@ -318,6 +318,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         speculative_num_steps: Optional[int] = None,
         speculative_num_draft_tokens: Optional[int] = None,
         record_nolora_graph: bool = False,
+        capture_bs_override: Optional[List[int]] = None,
     ):
         super().__init__(model_runner)
         # The env only opts in to the automatic LoRA variant pair; explicit
@@ -435,6 +436,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.captured_req_width,
             gathered_buffer_required=self.require_gathered_buffer,
         )
+        if capture_bs_override:
+            filtered = sorted({int(b) for b in capture_bs_override if int(b) > 0})
+            if filtered:
+                self.capture_bs = filtered
+                if self.compile_bs:
+                    self.compile_bs = [b for b in self.compile_bs if b in set(filtered)]
         self.max_bs = max(self.capture_bs)
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)

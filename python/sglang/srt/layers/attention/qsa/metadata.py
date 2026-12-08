@@ -97,6 +97,14 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     dense_prefill_shortcut: bool = False
     # Host copy of the extend sequence_lengths; lets prefill MQA skip a device sync.
     prefill_sequence_lengths_cpu: Optional[Tuple[int, ...]] = None
+    # Cached layer-independent prefill MQA range tensors (computed once per forward).
+    prefill_row_starts: Optional[torch.Tensor] = None
+    prefill_row_ends: Optional[torch.Tensor] = None
+    prefill_compressed_cu_seqlens: Optional[torch.Tensor] = None
+    prefill_row_sequence_lengths: Optional[torch.Tensor] = None
+    prefill_complete_blocks_sum: Optional[int] = None
+    prefill_complete_blocks_max: Optional[int] = None
+    prefill_dense_topk_indices: Optional[torch.Tensor] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.sequence_lengths.to(torch.int32)
@@ -159,31 +167,47 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
         ratio = self.compress_ratio
         compressed_buffer = pool.get_qsa_compressed_k_buffer(layer_id)
         sequence_lengths = self.sequence_lengths.to(torch.int32)
-        sequence_lengths_list = self.prefill_sequence_lengths_cpu
-        if sequence_lengths_list is None:
-            sequence_lengths_list = sequence_lengths.tolist()
-        complete_blocks = [int(length) // ratio for length in sequence_lengths_list]
-        if query_sequence_ids is None:
-            query_sequence_ids = self.token_to_batch_idx
-        num_valid_tokens = query_sequence_ids.numel()
-        if positions.numel() < num_valid_tokens:
-            raise ValueError(
-                "QSA prefill positions are shorter than the request mapping: "
-                f"positions={positions.numel()}, mapping={num_valid_tokens}"
+        if (
+            query_sequence_ids is None
+            and self.prefill_row_starts is not None
+            and self.prefill_row_ends is not None
+            and self.prefill_compressed_cu_seqlens is not None
+            and self.prefill_complete_blocks_sum is not None
+            and self.prefill_complete_blocks_max is not None
+        ):
+            row_starts = self.prefill_row_starts
+            row_ends = self.prefill_row_ends
+            compressed_cu_seqlens = self.prefill_compressed_cu_seqlens
+            total_blocks = self.prefill_complete_blocks_sum
+            max_blocks = self.prefill_complete_blocks_max
+        else:
+            sequence_lengths_list = self.prefill_sequence_lengths_cpu
+            if sequence_lengths_list is None:
+                sequence_lengths_list = sequence_lengths.tolist()
+            complete_blocks = [int(length) // ratio for length in sequence_lengths_list]
+            if query_sequence_ids is None:
+                query_sequence_ids = self.token_to_batch_idx
+            num_valid_tokens = query_sequence_ids.numel()
+            if positions.numel() < num_valid_tokens:
+                raise ValueError(
+                    "QSA prefill positions are shorter than the request mapping: "
+                    f"positions={positions.numel()}, mapping={num_valid_tokens}"
+                )
+            positions = positions[:num_valid_tokens]
+            row_starts, row_ends, compressed_cu_seqlens = build_qsa_row_ranges(
+                sequence_lengths,
+                positions.to(sequence_lengths.device),
+                query_sequence_ids.to(sequence_lengths.device),
+                self.compress_ratio,
             )
-        positions = positions[:num_valid_tokens]
-        row_starts, row_ends, compressed_cu_seqlens = build_qsa_row_ranges(
-            sequence_lengths,
-            positions.to(sequence_lengths.device),
-            query_sequence_ids.to(sequence_lengths.device),
-            self.compress_ratio,
-        )
+            total_blocks = sum(complete_blocks)
+            max_blocks = max(complete_blocks, default=0)
         compressed_keys = gather_qsa_compressed_keys(
             compressed_buffer,
             self.token_slot_table,
             compressed_cu_seqlens,
-            sum(complete_blocks),
-            max(complete_blocks, default=0),
+            total_blocks,
+            max_blocks,
             ratio,
         )
         return compressed_keys, row_starts, row_ends, sequence_lengths

@@ -1158,6 +1158,12 @@ class MambaAttnBackendBase(AttentionBackend):
                     ssm_states[forward_metadata.track_ssm_h_dst] = h_track_buf[
                         forward_metadata.track_ssm_h_batch_src
                     ].to(ssm_states.dtype, copy=False)
+                elif (
+                    h is None
+                    and forward_metadata.state_checkpoint_indices is not None
+                ):
+                    # Checkpoints were scattered directly into ssm_states in-kernel.
+                    pass
                 else:
                     assert h is not None
                     h = h.squeeze(0)

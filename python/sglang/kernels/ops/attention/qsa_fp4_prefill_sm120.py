@@ -258,9 +258,21 @@ def qsa_fp4_prefill_sm120(
         scratch.ensure(n_tiles, nb, ucap, nsplit)
 
     out = torch.empty_like(q)
-    cu_q_i32 = cu_seqlens_q.to(torch.int32).contiguous()
-    kv_lens_i32 = kv_lens.to(torch.int32).contiguous()
-    req_idx_i32 = req_indices.to(torch.int32).contiguous()
+    cu_q_i32 = (
+        cu_seqlens_q
+        if cu_seqlens_q.dtype == torch.int32 and cu_seqlens_q.is_contiguous()
+        else cu_seqlens_q.to(torch.int32).contiguous()
+    )
+    kv_lens_i32 = (
+        kv_lens
+        if kv_lens.dtype == torch.int32 and kv_lens.is_contiguous()
+        else kv_lens.to(torch.int32).contiguous()
+    )
+    req_idx_i32 = (
+        req_indices
+        if req_indices.dtype == torch.int32 and req_indices.is_contiguous()
+        else req_indices.to(torch.int32).contiguous()
+    )
 
     mod = _jit_qsa_fp4_prefill_sm120_module()
     mod.run(

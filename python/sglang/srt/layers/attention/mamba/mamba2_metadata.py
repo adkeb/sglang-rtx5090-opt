@@ -48,6 +48,8 @@ class ForwardMetadata:
     conv_block_table: Optional[torch.Tensor] = None
     logical_num_tokens: Optional[int] = None
     mamba_cache_indices_gdn: Optional[torch.Tensor] = None
+    mamba_cache_indices_i32: Optional[torch.Tensor] = None
+    extend_cu_seqlens_cpu: Optional[list[int]] = None
     # Mamba track DESTINATION slots (PHYSICAL, length == batch). Like
     # mamba_cache_indices: a backend-owned static buffer under cuda-graph (translated
     # in-place each replay), eager sets the translated decode tensor. The decode
@@ -281,7 +283,13 @@ class Mamba2Metadata(ForwardMetadata):
         context_lens_tensor = forward_batch.extend_prefix_lens
         assert context_lens_tensor is not None
         has_initial_states = context_lens_tensor > 0
-        prep_initial_states = torch.any(has_initial_states[:num_prefills]).item()
+        extend_prefix_lens_cpu = forward_batch.extend_prefix_lens_cpu
+        if extend_prefix_lens_cpu is not None:
+            prep_initial_states = any(
+                x > 0 for x in extend_prefix_lens_cpu[:num_prefills]
+            )
+        else:
+            prep_initial_states = torch.any(has_initial_states[:num_prefills]).item()
 
         query_start_loc = forward_metadata.query_start_loc[: num_prefills + 1]
         _seq_idx_output_size = (
@@ -316,9 +324,20 @@ class Mamba2Metadata(ForwardMetadata):
         mamba_track_mask_indices = None
         conv_states_mask_indices = None
         if forward_metadata.has_mamba_track_mask:
-            mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
-                as_tuple=True
-            )[0]
+            mask_cpu = getattr(forward_batch, "mamba_prefill_track_mask_cpu", None)
+            if (
+                mask_cpu is not None
+                and len(mask_cpu) == forward_batch.mamba_track_mask.shape[0]
+            ):
+                mamba_track_mask_indices = torch.tensor(
+                    [i for i, flag in enumerate(mask_cpu) if flag],
+                    dtype=torch.int64,
+                    device=forward_batch.mamba_track_mask.device,
+                )
+            else:
+                mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
+                    as_tuple=True
+                )[0]
             conv_states_mask_indices = forward_batch.mamba_track_indices[
                 mamba_track_mask_indices
             ]
