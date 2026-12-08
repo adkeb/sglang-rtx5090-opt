@@ -92,8 +92,8 @@ python scripts/rtx5090_qwen4/bench_gate.py --tag my_run --quick
 
 ## Contributors
 
-- **adkeb** (`@adkeb`)
-- **Aiziyou918** (`james.he918@gmail.com`)
+- **[@adkeb](https://github.com/adkeb)**
+- **[@Aiziyou918](https://github.com/Aiziyou918)** (`james.he918@gmail.com`)
 
 Built on top of upstream [`sgl-project/sglang`](https://github.com/sgl-project/sglang) PR `#55182` and community SM120/Qwen4/DFlash2 work.
 
