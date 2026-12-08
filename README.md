@@ -1,3 +1,104 @@
+<h1 align="center">SGLang — RTX 5090 D (SM120) 100%-Lossless Qwen4 Optimization Fork</h1>
+<p align="center">
+  <b>Pushing untouched BF16-dense + NVFP4-MoE <code>Qwen4-35B-A3B-NVFP4</code> + <code>DFlash2</code> to RTX 5090 D (32 GB) silicon limits</b><br>
+  <b>6,017 tok/s</b> lossless Wide ContextCopy · <b>28,881 tok/s</b> cold prefill · <b>98.5–99.0%</b> steady GPU active · <b>1,852 tok/s</b> <code>c=12</code> concurrency
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
+  <img src="https://img.shields.io/badge/upstream-sgl--project%2Fsglang%20PR%20%2355182%20(87c7111d)-lightgrey" alt="Upstream Base">
+  <img src="https://img.shields.io/badge/GPU-RTX%205090%20D%20(SM120%2032GB)-76B900?logo=nvidia" alt="RTX 5090 D">
+  <img src="https://img.shields.io/badge/precision-100%25%20Lossless%20(Untouched%20BF16%20Dense)-brightgreen" alt="Lossless">
+  <img src="https://img.shields.io/badge/parity-7%2F7%20PASS%20%26%20EXACT-brightgreen" alt="Parity">
+</p>
+
+<p align="center">
+  <a href="#rtx-5090-d-sm120-lossless-optimization-highlights">Optimization Results</a> ·
+  <a href="#technical-breakdown-waves-14">Technical Breakdown</a> ·
+  <a href="#rtx-5090-d-quickstart">Quickstart</a> ·
+  <a href="#contributors">Contributors</a> ·
+  <a href="https://github.com/adkeb/sglang-rtx5090-opt/compare/upstream-pr55182...main">Full Diff vs Upstream</a> ·
+  <a href="#sglangtop">Upstream SGLang Docs</a>
+</p>
+
+---
+
+## RTX 5090 D (SM120) Lossless Optimization Highlights
+
+This repository is an independent **RTX 5090 D (Blackwell SM120, 32 GB GDDR7 @ 1,792 GB/s)** performance-engineering fork of [`sgl-project/sglang`](https://github.com/sgl-project/sglang), branched from exact upstream Qwen4 Day-0 PR [`#55182`](https://github.com/sgl-project/sglang/pull/55182) (`upstream-pr55182`, commit `87c7111d`).
+
+Every optimization on `main` is **100% lossless on target model weights** — all dense BF16 projections (`GDN`, `QSA`, `Hyper-Connections`, `Shared Expert`, `lm_head`) and multimodal weights remain **completely untouched**, while pushing silicon efficiency to **98.5–99.0% steady GPU active** (`100.0%` on prefill & concurrent batches, up to `552 W` TDP, **0 blocking `cudaStreamSynchronize`/step** down from `7`).
+
+Tested on **Native Ubuntu 26.04 LTS**, **NVIDIA RTX 5090 D (32,607 MiB)**, Driver `620.73.04`, CUDA `13.5`, PyTorch `2.14.1+cu130`, FlashInfer `0.7.6.post1`, Ryzen 9 9950X3D (45 GiB RAM), running **`Qwen4-35B-A3B-NVFP4` + `Qwen4-35B-A3B-Dflash2`** with `--ple-offload-embedding`.
+
+### Headline Benchmarks: Upstream PR `#55182` (`87c7111d`) → This Fork (`main`, `wave4-lossless-verified`)
+
+| Dimension | Workload / Metric | Upstream PR `#55182` (`87c7111d`) | Wave-3 (`K=8` cap) | **This Fork (`main`, 100% Lossless)** | Speedup vs Upstream |
+|---|---|---:|---:|---:|---:|
+| **Agentic Big Edit** | 440-line Python edit (3,503 tok, AST + exact edit) | — | `938.1 tok/s` (`al=6.59`) | **`6,017.4 tok/s`** (`al=77.84`, **`EXACT`**) | **`6.41×`** vs `K=8` |
+| **Agentic Med Edit** | Targeted Python edit (1,907 tok, AST + exact edit) | — | `903.7 tok/s` (`al=6.42`) | **`3,030.4 tok/s`** (`al=29.73`, **`EXACT`**) | **`3.35×`** vs `K=8` |
+| **Raw Decode (`--spec 0`)** | Single-token decode floor (no speculation) | `195.4 tok/s` (`5.12 ms`) | `242.8 tok/s` (`4.12 ms`) | **`242.8 tok/s`** (`98.99%` GPU active) | **`+24.3%`** (`85%` BW roof) |
+| **DFlash2 Thinking** | Math CoT (`reasoning_parser=qwen4`) | `561.1 tok/s` (`TTFT 50.6ms`) | `674.1 tok/s` (`20.1ms`) | **`674.4 tok/s`** (`TTFT 20.1 ms`) | **`+20.2%` / `2.5×` TTFT** |
+| **DFlash2 JSON** | Strict structured JSON output | `436.3 tok/s` (`TTFT 50.3ms`) | `608.5 tok/s` (`19.6ms`) | **`608.9 tok/s`** (`TTFT 19.6 ms`) | **`+39.6%` / `2.6×` TTFT** |
+| **DFlash2 Conv / Prose** | Bilingual dialogue / Chinese long prose | `339.0 / 254.1 tok/s` | `426.0 / 314.4 tok/s` | **`426.1 / 314.2 tok/s`** (`TTFT ~20ms`) | **`+25.7% / +23.7%`** |
+| **DFlash2 Code Edit** | Multi-bug Python fix (AST verified) | `488.4 tok/s` (`TTFT 149ms`) | `562.6 tok/s` (`82.4ms`) | **`586.4–595.5 tok/s`** (`TTFT 82 ms`) | **`+20–22%` / `1.8×` TTFT** |
+| **Cold Prefill (`4K / 16K`)** | Uncached `pp4k` / `pp16k` (dflash / raw) | `18,884 / 18,662 tok/s` | `28,477 / 28,104 tok/s` | **`28,645 / 28,150 tok/s`** (raw **`28.9K`**) | **`+51.7% / +50.8%`** |
+| **8K Prefix Cache Turn-2** | 8,150-tok cached prefix + 155 new tok | `440.6 → 57.0 ms` (`7.7×`) | `286.6 → 30.2 ms` | **`286.6 → 29.4–30.2 ms`** (raw **`25.6 ms`**) | **`14.6–17.2×`** vs base T1 |
+| **Concurrency (`c=4`)** | 4 simultaneous requests (agg tok/s / tail TTFT) | `417.5` (`1,301 ms` tail) | `977.5` (`88 ms` tail) | **`988.4 tok/s`** (`88 ms` tail) | **`2.37×` / `14.8×` tail** |
+| **Concurrency (`c=8`)** | 8 simultaneous requests (agg tok/s / tail TTFT) | `433.4` (`3,713 ms` tail) | `1,514.3` (`80 ms` tail) | **`1,520.1 tok/s`** (`80 ms` tail) | **`3.51×` / `46.4×` tail** |
+| **Concurrency (`c=12`)** | 12 simultaneous requests (`max_running_requests`) | Capped at `2` | `1,852.3` (`100 ms` tail) | **`1,840.2–1,857.9 tok/s`** (`100 ms` tail) | **`4.27×` cap (`6×` slots)** |
+| **Silicon Active Efficiency** | `nsys --cuda-graph-trace=node` steady-state | `87.0%` (`7` syncs/step) | `98.5%` (`0` syncs/step) | **`98.5–99.0%` decode / `100%` prefill+batch** | **Zero host sync stalls** |
+
+---
+
+## Technical Breakdown (Waves 1–4)
+
+1. **Wave-1 (`wave1-verified`) — SM120 Decode Fusion, Zero-D2H SWA & Host PLE THP**:
+   - Integrated SM120 PDL BF16 GEMV (`#55372`), low-M NVFP4 Marlin MoE (`#55373`), SM120 Hyper-Connection mix/boundary fusion (`#55375`, `#55378`), fixed hardcoded `_QWEN4_HIDDEN_SIZE=2560` in `qwen4_gate.py` (`#55858`), and enabled x86_64 `2 MiB` THP (`MADV_HUGEPAGE`) for the 19 GiB pinned PLE table (`#51065` adapted — `0.655 ms` for 4K tokens).
+   - Fixed `flashinfer_backend.py` DFlash2 all-SWA path (killed **6/7 blocking D2H syncs/step**), QSA zero-sync `max_q` + dense causal SDPA fast-path, fused `6 → 1` GDN prefill prep, PR `#55555` prompt-end Mamba checkpointing (`99.7%` 8K hit rate), and PR `#55374` / `#55462` DFlash2 hot-vocab + pre-captured aux draft-KV CUDA graphs.
+2. **Wave-2 (`wave2-verified`) — Single-Copy Hybrid NVFP4 MoE, FP4 QSA KV & Zero-Sync `trtllm_mha`**:
+   - Built custom SM120 low-M NVFP4 MoE kernel (`nvfp4_moe_cutlass_lowm_sm120`) directly reading canonical FlashInfer CUTLASS weights (zero extra VRAM) while routing `M > 32` prefill to AutoTuned W4A4 FP4 Tensor Cores (**`3.05×` MoE prefill**).
+   - Enabled draft-only BF16 override on `fp4_e4m3_block16` target KV to unlock PR `#55960` SM120 FP4-pool QSA prefill (**`6.00×` QSA prefill**, `27.1 → 4.52 ms`).
+   - Switched DFlash2 draft attention to `trtllm_mha` (`needs_cpu_seq_lens=False`), eliminating the last blocking `cudaStreamSynchronize` (`7 → 0` syncs/step) and unlocking `max_running_requests: 2 → 12` via ReplaySSM + `extra_buffer_lazy`.
+3. **Wave-3 (`wave3-verified`) — Pareto W4A16/W4A4 Low-M MoE, Fused TC Prefill HC, Breakable Prefill Graphs & `D-cut`**:
+   - Upgraded low-M CUTLASS MoE to exact W4A16 BF16-activation dequant for `M=2..8` (preserving full DFlash2 `accept_len`), zero-atomic 65-CTA low-M HC boundary, and fused Tensor-Core prefill HC boundary (`-7.41 ms` @ `pp4k`, `1,398 GB/s` DRAM + `84.2%` L2 hit).
+   - Added breakable prefill CUDA graphs (`bs=128,192,256` -> short TTFT `19.6–20.8 ms`, 8K Turn-2 `25.6–30.2 ms`), FlashInfer GDN GCD checkpoints, SM120 ReplaySSM verify tiling, Marlin FP8 wide draft MLP `gate_up_proj` (`-120 MiB` VRAM), and SM120-calibrated training-free uniform adaptive verify width `D-cut` (`#55442`, `K={4,8}`).
+4. **Wave-4 (`wave4-lossless-verified`) — 100%-Lossless Wide ContextCopy (`K=32/64/96`) & Fused GDN Conv1d Prefill**:
+   - Built `WideContextCopyEngine` (`wide_context_copy.py`): full 32K prompt+generation GPU suffix matcher with O(1) cursor lock, fast prompt ramp (`8 → 64 → 96`), CoT guard, zero-draft-skip, and CUDA-graphed wide target verify (`K={32,64,96}`) backed by compact `84 MiB` GDN/QSA/PLE wide-verify scratch + `4.33×` parallel read-only Triton conv1d + zero-sync 30L FP32 rollback (`6,017 tok/s` `agentic_big`, `3,030 tok/s` `agentic_med`, **100% `PASS | EXACT`**).
+   - Added bit-exact single-launch 2D-tiled `fused_gdn_conv1d_prefill_prepare` (`0` diffs across 7 test suites, `-2.92 ms` @ `pp4k`, `-10.9 ms` @ `pp16k`).
+
+---
+
+## RTX 5090 D Quickstart
+
+```bash
+# 1. Install editable into a Python 3.12 + CUDA 13.x venv (cap MAX_JOBS=4 on <=48 GiB RAM hosts)
+export MAX_JOBS=4 CMAKE_BUILD_PARALLEL_LEVEL=4
+pip install -e python --no-build-isolation
+
+# 2. (Optional, recommended) Build the 163K bilingual EN+ZH+Code+Math DFlash2 hot-token map
+python scripts/rtx5090_qwen4/build_token_map.py \
+  --model-path ~/sglang/models/Qwen4-35B-A3B-NVFP4 \
+  --output ~/sglang/cache/token_maps/qwen4_en_zh_math_163k.pt
+
+# 3. Launch the 100%-lossless RTX 5090 D server (port 30000)
+bash scripts/rtx5090_qwen4/start-qwen4-5090.sh
+
+# 4. Run the full 7-workload parity & steady-state benchmark gate
+python scripts/rtx5090_qwen4/bench_gate.py --tag my_run --quick
+```
+
+---
+
+## Contributors
+
+- **adkeb** (`@adkeb`)
+- **Aiziyou918** (`james.he918@gmail.com`)
+
+Built on top of upstream [`sgl-project/sglang`](https://github.com/sgl-project/sglang) PR `#55182` and community SM120/Qwen4/DFlash2 work.
+
+---
+
 # SGLang: Fast inference for LLMs and multimodal models
 
 <p align="center" id="sglangtop">
