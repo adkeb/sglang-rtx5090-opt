@@ -339,6 +339,49 @@ def _run_flashinfer_cutlass(
         )
         if result is not None:
             return _maybe_apply_routed_scaling_factor(result, quant_info, runner_config)
+    if (
+        quant_info.quant_type == "fp4"
+        and runner_config.is_gated
+        and runner_config.activation == "silu"
+        and runner_config.gemm1_alpha is None
+        and runner_config.gemm1_clamp_limit is None
+        and runner_config.swiglu_limit is None
+        and not runner_config.apply_router_weight_on_input
+        and runner_config.routed_scaling_factor in (None, 1.0)
+        and runner_config.moe_ep_size == runner_config.moe_tp_size == 1
+        and x_sf is None
+        and not enable_alltoall
+        and output_dtype == torch.bfloat16
+        and quant_info.quant_scales is not None
+        and len(quant_info.quant_scales) == 6
+        and is_sm120()
+        and not envs.SGLANG_DISABLE_SM120_NVFP4_MOE_LOWM.get()
+        and not _flashinfer_autotune_active()
+    ):
+        from sglang.kernels.ops.moe.nvfp4_moe_cutlass_lowm_sm120 import (
+            can_use_nvfp4_moe_cutlass_lowm_sm120,
+            nvfp4_moe_cutlass_lowm_sm120,
+        )
+
+        if can_use_nvfp4_moe_cutlass_lowm_sm120(
+            x, quant_info.w13_weight, quant_info.w2_weight, topk_ids
+        ):
+            qs = quant_info.quant_scales
+            result = nvfp4_moe_cutlass_lowm_sm120(
+                x,
+                topk_ids,
+                topk_weights,
+                quant_info.w13_weight,
+                qs[1],
+                qs[0],
+                qs[2],
+                quant_info.w2_weight,
+                qs[4],
+                qs[3],
+                qs[5],
+                out=output,
+            )
+            return _maybe_apply_routed_scaling_factor(result, quant_info, runner_config)
     if quant_info.pair_w2_weight is not None:
         raise RuntimeError("A paired NVFP4 weight reached an unsupported MoE path")
 

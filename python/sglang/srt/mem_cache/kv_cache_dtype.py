@@ -122,6 +122,24 @@ def configure_kv_cache_dtype(
         # "auto" is the tag for an unquantized pool; backends gate descale on it.
         kv_cache_dtype_str = "auto"
 
+    # fp4_e4m3_block16 only exists for the target's QSA pool; a DFLASH draft
+    # owns an independent SWA KV pool (e.g. FlashInfer) that cannot store
+    # block-16 FP4 KV, so give the DFLASH draft its own compute-dtype KV.
+    if (
+        is_draft_worker
+        and is_dflash
+        and kv_cache_dtype_str == "fp4_e4m3_block16"
+        and kv_cache_dtype != model_dtype
+    ):
+        logger.info(
+            "DFLASH draft cannot read target's fp4_e4m3_block16 QSA KV pool: "
+            "overriding draft KV cache dtype %s -> %s.",
+            kv_cache_dtype,
+            model_dtype,
+        )
+        kv_cache_dtype = model_dtype
+        kv_cache_dtype_str = "auto"
+
     # INT8 only exists as the packed DSA record. A draft with any other layout
     # would cast its K/V to INT8 without scales, so it gets its own
     # compute-dtype KV.

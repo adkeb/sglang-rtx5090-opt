@@ -1965,6 +1965,41 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_cache = pool.layer_router.read(layer.layer_id).key()
             v_cache = pool.layer_router.read(layer.layer_id).value()
             kv_scales = (None, None)
+            if not is_batch_invariant_mode_enabled():
+                from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
+                    can_use_sparse_gqa_paged_prefill_sm120,
+                    sparse_gqa_paged_prefill_sm120,
+                )
+
+                q_contig = q.contiguous()
+                max_q = max(extend_lens, default=1)
+                req_indices_i32 = (
+                    req_indices[: len(sequence_lens)].to(torch.int32).contiguous()
+                )
+                if can_use_sparse_gqa_paged_prefill_sm120(
+                    q_contig,
+                    k_cache,
+                    v_cache,
+                    topk_indices,
+                    cu_seqlens_q,
+                    sequence_lens_tensor,
+                    req_to_token,
+                    req_indices_i32,
+                    max_q,
+                ):
+                    output = sparse_gqa_paged_prefill_sm120(
+                        q_contig,
+                        k_cache,
+                        v_cache,
+                        topk_indices,
+                        cu_seqlens_q,
+                        sequence_lens_tensor,
+                        req_to_token,
+                        req_indices_i32,
+                        layer.scaling,
+                        max_q,
+                    )
+                    return self._pad_extend_output(output, num_output_rows)
         else:
             k_cache, v_cache, kv_scales = fp4_kv
             if (

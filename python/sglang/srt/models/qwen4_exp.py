@@ -110,6 +110,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     make_ple_file_rss_trimmer,
 )
 from sglang.srt.runtime_context import (
+    get_exec,
     get_forward,
     get_memory,
     get_model,
@@ -1982,6 +1983,182 @@ class Qwen4ExpLayerExtensionMixin:
             captured.capture(hidden_states)
         return hidden_states
 
+    def _can_run_sm120_nvfp4_ffn(self, hidden_states: torch.Tensor) -> bool:
+        mode = getattr(self, "_sm120_nvfp4_ffn_mode", False)
+        if mode is False:
+            mlp = self.mlp
+            experts = getattr(mlp, "experts", None)
+            runner_cfg = getattr(experts, "moe_runner_config", None)
+            parallel = get_parallel()
+            common_ok = (
+                _is_cuda
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability() == (12, 0)
+                and not envs.SGLANG_DISABLE_SM120_NVFP4_MOE_LOWM.get()
+                and isinstance(mlp, Qwen2MoeSparseMoeBlock)
+                and parallel.tp_size == 1
+                and parallel.moe_ep_size == 1
+                and parallel.attn_dp_size == 1
+                and mlp.shared_expert is not None
+                and mlp.shared_expert_gate is not None
+                and not mlp.enable_shared_expert_fusion
+                and not mlp._use_mega_moe
+                and get_moe_a2a_backend().is_none()
+                and experts is not None
+                and experts.runner_backend is not None
+                and experts.intermediate_size_per_partition == 512
+                and mlp.topk.topk_config.top_k == 8
+                and runner_cfg is not None
+                and runner_cfg.is_gated
+                and runner_cfg.activation == "silu"
+                and runner_cfg.gemm1_alpha is None
+                and runner_cfg.gemm1_clamp_limit is None
+                and runner_cfg.swiglu_limit is None
+                and not runner_cfg.apply_router_weight_on_input
+                and runner_cfg.routed_scaling_factor in (None, 1.0)
+                and not runner_cfg.no_combine
+            )
+            mode = None
+            if common_ok:
+                if (
+                    experts.runner_backend.is_marlin()
+                    and getattr(experts, "w13_weight_scale_2", None) is not None
+                    and getattr(experts, "w2_weight_scale_2", None) is not None
+                ):
+                    mode = "marlin"
+                elif (
+                    experts.runner_backend.is_flashinfer_cutlass()
+                    and getattr(experts, "w13_blockscale_swizzled", None) is not None
+                    and getattr(experts, "w2_blockscale_swizzled", None) is not None
+                    and getattr(experts, "w13_input_scale_quant", None) is not None
+                    and getattr(experts, "w2_input_scale_quant", None) is not None
+                    and getattr(experts, "g1_alphas", None) is not None
+                    and getattr(experts, "g2_alphas", None) is not None
+                    and experts.w13_weight.ndim == 3
+                    and experts.w13_weight.shape[1:] == (1024, 1024)
+                    and experts.w2_weight.ndim == 3
+                    and experts.w2_weight.shape[1:] == (2048, 256)
+                ):
+                    mode = "cutlass"
+            self._sm120_nvfp4_ffn_mode = mode
+        if mode is None:
+            return False
+        if mode == "cutlass":
+            from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+                _flashinfer_autotune_active,
+            )
+
+            if _flashinfer_autotune_active():
+                return False
+        return (
+            hidden_states.is_cuda
+            and hidden_states.ndim == 2
+            and 1 <= hidden_states.shape[0] <= (32 if mode == "cutlass" else 8)
+            and hidden_states.shape[1] == 2048
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and not get_forward().sp_active
+            and not get_attn_tp_context().input_scattered
+            and not torch.compiler.is_compiling()
+            and not (
+                get_exec().moe.enable_paged_experts and is_in_breakable_cuda_graph()
+            )
+        )
+
+    def _run_sm120_nvfp4_ffn(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        from sglang.srt.layers.moe.moe_runner.marlin import _fused_unpack_packed_topk
+
+        mlp = self.mlp
+        experts = mlp.experts
+        alt_stream = mlp.alt_stream
+        use_dual = alt_stream is not None and get_is_capture_mode()
+        if use_dual:
+            current = torch.cuda.current_stream()
+            alt_stream.wait_stream(current)
+            # Zero-clone overlap: both branches read hidden_states read-only.
+            with torch.cuda.stream(alt_stream):
+                shared_out = mlp._forward_shared_experts(hidden_states, apply_gate=False)
+            # Keep router -> topk -> fc1 -> fc2 on current_stream for unbroken PDL!
+            router_logits, _ = mlp.gate(hidden_states)
+            topk_output = mlp.topk(hidden_states, router_logits)
+        else:
+            shared_out = mlp._forward_shared_experts(hidden_states, apply_gate=False)
+            router_logits, _ = mlp.gate(hidden_states)
+            topk_output = mlp.topk(hidden_states, router_logits)
+
+        if hasattr(topk_output, "topk_weights"):
+            topk_ids = topk_output.topk_ids
+            topk_weights = topk_output.topk_weights
+        else:
+            topk_ids, topk_weights = _fused_unpack_packed_topk(
+                topk_output.packed_topk_ids
+            )
+        if topk_ids.dtype != torch.int32:
+            topk_ids = topk_ids.to(torch.int32)
+        if topk_weights.dtype != torch.float32:
+            topk_weights = topk_weights.to(torch.float32)
+
+        if getattr(self, "_sm120_nvfp4_ffn_mode", "marlin") == "cutlass":
+            from sglang.kernels.ops.moe.nvfp4_moe_cutlass_lowm_sm120 import (
+                nvfp4_moe_cutlass_lowm_compute_sm120,
+                nvfp4_moe_cutlass_lowm_sum_shared_sm120,
+            )
+
+            routed = nvfp4_moe_cutlass_lowm_compute_sm120(
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                experts.w13_weight,
+                experts.w13_blockscale_swizzled,
+                experts.w13_input_scale_quant,
+                experts.g1_alphas,
+                experts.w2_weight,
+                experts.w2_blockscale_swizzled,
+                experts.w2_input_scale_quant,
+                experts.g2_alphas,
+            )
+            if use_dual:
+                current.wait_stream(alt_stream)
+                shared_out.record_stream(current)
+            return nvfp4_moe_cutlass_lowm_sum_shared_sm120(
+                hidden_states,
+                topk_ids,
+                routed,
+                shared_out,
+                mlp.shared_expert_gate.weight.squeeze(0),
+                experts.w13_weight.shape[0],
+            )
+
+        from sglang.kernels.ops.moe.nvfp4_moe_lowm_sm120 import (
+            nvfp4_moe_lowm_compute_sm120,
+            nvfp4_moe_lowm_sum_shared_sm120,
+        )
+
+        routed = nvfp4_moe_lowm_compute_sm120(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            experts.w13_weight,
+            experts.w13_weight_scale,
+            experts.w13_weight_scale_2,
+            experts.w2_weight,
+            experts.w2_weight_scale,
+            experts.w2_weight_scale_2,
+        )
+        if use_dual:
+            current.wait_stream(alt_stream)
+            shared_out.record_stream(current)
+        return nvfp4_moe_lowm_sum_shared_sm120(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            experts.w2_weight_scale_2,
+            routed,
+            shared_out,
+            mlp.shared_expert_gate.weight.squeeze(0),
+            experts.w13_weight.shape[0],
+        )
+
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
@@ -2023,6 +2200,11 @@ class Qwen4ExpLayerExtensionMixin:
                                 is_tp_path=True
                             ),
                         )
+                elif (
+                    not ffn_exit.defer_moe_finalize
+                    and self._can_run_sm120_nvfp4_ffn(hidden_states)
+                ):
+                    hidden_states = self._run_sm120_nvfp4_ffn(hidden_states)
                 else:
                     hidden_states = self.mlp(
                         hidden_states,

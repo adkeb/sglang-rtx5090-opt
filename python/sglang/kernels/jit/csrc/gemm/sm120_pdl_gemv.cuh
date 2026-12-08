@@ -2,19 +2,10 @@
 // SM120 PDL-launched low-M BF16 projection (GEMV) for M = 1..16 rows:
 //   out[m, n] = bf16(sum_k x[m, k] * w[n, k])   (FP32 accumulation)
 //
-// One CTA owns 16 consecutive weight rows and the full K. Its KS warps split K
-// into KS contiguous slices of KC x 64 columns; every lane holds its whole
-// slice share of the weight tile in registers (2 x KC 32-byte loads), so a CTA
-// keeps 16 x K x 2 bytes of weights in flight. The weights are constant, so the
-// first EARLY chunks are issued before griddepcontrol.wait and stream while the
-// previous kernel drains; x (produced upstream) is read after the wait.
-//
-// The weight tile is the m16n8k16 A operand (16 weight rows) and x is the B
-// operand (8 batch rows per fragment, NB fragments). Each lane loads 16
-// contiguous K values of one row; A and B use the same lane-to-K mapping, so a
-// fragment covers 64 K columns in 4 MMAs. Warp partials are summed in shared
-// memory in a fixed warp order, so results are deterministic and each output
-// row depends only on its own x row (and not on M).
+// Wave-2 RTX 5090 D extension: adds streaming multi-stage K-loop support for
+// K = 6144 (DFlash2 MLP down_proj), K = 8192, and K = 10240 (DFlash2 fc.weight)
+// while keeping register footprint minimal (EARLY=2 weight chunks preloaded
+// before griddepcontrol.wait, remaining chunks streamed 2 at a time).
 
 #pragma once
 
@@ -39,8 +30,6 @@ constexpr int kMaxRows = 16;
 
 using u32x8 = device::AlignedStorage<uint32_t, 8>;
 
-// One 32-byte load per lane. ld.global.v8.b32 needs PTX ISA 8.8 (CUDA 12.9);
-// older toolkits issue the same bytes as two 16-byte loads with the same qualifiers.
 #if CUDA_VERSION >= 12090
 #define SM120_PDL_GEMV_LOAD(QUAL, r, ptr)                                         \
   asm volatile("ld.global" QUAL ".v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];" \
@@ -71,14 +60,12 @@ using u32x8 = device::AlignedStorage<uint32_t, 8>;
                : "memory")
 #endif
 
-// Non-coherent streaming load (after the wait).
 __device__ __forceinline__ u32x8 load_weight(void const* ptr) {
   u32x8 r;
   SM120_PDL_GEMV_LOAD(".nc.L1::no_allocate.L2::256B", r, ptr);
   return r;
 }
 
-// Coherent variant issued before the PDL wait so ptxas keeps it ahead of it.
 __device__ __forceinline__ u32x8 load_weight_now(void const* ptr) {
   u32x8 r;
   SM120_PDL_GEMV_LOAD(".L1::no_allocate.L2::256B", r, ptr);
@@ -175,7 +162,109 @@ __global__ void __launch_bounds__(KS * 32) pdl_gemv_kernel(
     }
   }
 
-  // acc[b] = {(row g, batch 2q), (row g, batch 2q+1), (row g+8, batch 2q), (row g+8, batch 2q+1)}
+#pragma unroll
+  for (int b = 0; b < NB; ++b) {
+    int const col = b * 8 + quarter * 2;
+    s_part[warp][col][group] = acc[b][0];
+    s_part[warp][col + 1][group] = acc[b][1];
+    s_part[warp][col][group + 8] = acc[b][2];
+    s_part[warp][col + 1][group + 8] = acc[b][3];
+  }
+  __syncthreads();
+
+  if (tid < NB * 8 * kTileRows) {
+    int const batch = tid / kTileRows;
+    int const r = tid % kTileRows;
+    if (batch < rows && n0 + r < n) {
+      float sum = s_part[0][batch][r];
+#pragma unroll
+      for (int s = 1; s < KS; ++s) {
+        sum = __fadd_rn(sum, s_part[s][batch][r]);
+      }
+      out[static_cast<int64_t>(batch) * out_stride + n0 + r] = __float2bfloat16_rn(sum);
+    }
+  }
+}
+
+// Streaming large-K PDL GEMV for K = KS * STAGES * 2 * 64 (e.g. K=6144, 8192, 10240).
+// Preloads the first 2 chunks (stage 0) before PDL wait, then streams 2 chunks/iter
+// to keep register count low and DRAM bandwidth saturated.
+template <int KS, int STAGES, int NB, bool PDL>
+__global__ void __launch_bounds__(KS * 32) pdl_gemv_stream_kernel(
+    bf16 const* __restrict__ x,
+    bf16 const* __restrict__ w,
+    bf16* __restrict__ out,
+    int64_t x_stride,
+    int64_t out_stride,
+    int rows,
+    int n) {
+  constexpr int kStageChunks = 2;
+  constexpr int KC = STAGES * kStageChunks;
+  constexpr int K = KS * KC * kSpan;
+  __shared__ float s_part[KS][NB * 8][kTileRows + 1];
+
+  int const tid = threadIdx.x;
+  int const lane = tid & 31;
+  int const warp = tid >> 5;
+  int const group = lane >> 2;
+  int const quarter = lane & 3;
+  int const n0 = blockIdx.x * kTileRows;
+  bool const lo_ok = n0 + group < n;
+  bool const hi_ok = n0 + group + 8 < n;
+  int const column = warp * (KC * kSpan) + quarter * kVector;
+
+  bf16 const* lo_ptr = w + static_cast<int64_t>(lo_ok ? n0 + group : 0) * K + column;
+  bf16 const* hi_ptr = w + static_cast<int64_t>(hi_ok ? n0 + group + 8 : 0) * K + column;
+
+  // Preload stage 0 (2 chunks) before PDL wait
+  u32x8 wl[kStageChunks], wh[kStageChunks];
+#pragma unroll
+  for (int c = 0; c < kStageChunks; ++c) {
+    wl[c] = lo_ok ? load_weight_now(lo_ptr + c * kSpan) : u32x8{};
+    wh[c] = hi_ok ? load_weight_now(hi_ptr + c * kSpan) : u32x8{};
+  }
+  device::PDLTriggerSecondary<PDL>();
+  device::PDLWaitPrimary<PDL>();
+
+  float acc[NB][4];
+#pragma unroll
+  for (int b = 0; b < NB; ++b) {
+    acc[b][0] = acc[b][1] = acc[b][2] = acc[b][3] = 0.0f;
+  }
+
+  // Stage 0 compute with preloaded weights
+#pragma unroll
+  for (int c = 0; c < kStageChunks; ++c) {
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+      int const row = group + 8 * b;
+      bool const ok = row < rows;
+      u32x8 xv = ok ? load_value(x + static_cast<int64_t>(row) * x_stride + column + c * kSpan) : u32x8{};
+      mma_step(acc[b], wl[c], wh[c], xv);
+    }
+  }
+
+  // Remaining stages streamed 2 chunks at a time
+#pragma unroll 1
+  for (int st = 1; st < STAGES; ++st) {
+    int const c_base = st * kStageChunks;
+#pragma unroll
+    for (int c = 0; c < kStageChunks; ++c) {
+      wl[c] = lo_ok ? load_weight(lo_ptr + (c_base + c) * kSpan) : u32x8{};
+      wh[c] = hi_ok ? load_weight(hi_ptr + (c_base + c) * kSpan) : u32x8{};
+    }
+#pragma unroll
+    for (int c = 0; c < kStageChunks; ++c) {
+#pragma unroll
+      for (int b = 0; b < NB; ++b) {
+        int const row = group + 8 * b;
+        bool const ok = row < rows;
+        u32x8 xv = ok ? load_value(x + static_cast<int64_t>(row) * x_stride + column + (c_base + c) * kSpan) : u32x8{};
+        mma_step(acc[b], wl[c], wh[c], xv);
+      }
+    }
+  }
+
 #pragma unroll
   for (int b = 0; b < NB; ++b) {
     int const col = b * 8 + quarter * 2;
@@ -242,10 +331,30 @@ inline void launch_nb(Operands const& o, bool pdl, bool half_early) {
   }
 }
 
+template <int KS, int STAGES>
+inline void launch_stream_nb(Operands const& o, bool pdl) {
+  int const blocks = (o.n + kTileRows - 1) / kTileRows;
+  if (o.rows <= 8) {
+    if (pdl) {
+      host::LaunchKernel(blocks, KS * 32, o.device)
+          .enable_pdl(true)(pdl_gemv_stream_kernel<KS, STAGES, 1, true>, o.x, o.w, o.out, o.x_stride, o.out_stride, o.rows, o.n);
+    } else {
+      host::LaunchKernel(blocks, KS * 32, o.device)
+          .enable_pdl(false)(pdl_gemv_stream_kernel<KS, STAGES, 1, false>, o.x, o.w, o.out, o.x_stride, o.out_stride, o.rows, o.n);
+    }
+  } else {
+    if (pdl) {
+      host::LaunchKernel(blocks, KS * 32, o.device)
+          .enable_pdl(true)(pdl_gemv_stream_kernel<KS, STAGES, 2, true>, o.x, o.w, o.out, o.x_stride, o.out_stride, o.rows, o.n);
+    } else {
+      host::LaunchKernel(blocks, KS * 32, o.device)
+          .enable_pdl(false)(pdl_gemv_stream_kernel<KS, STAGES, 2, false>, o.x, o.w, o.out, o.x_stride, o.out_stride, o.rows, o.n);
+    }
+  }
+}
+
 }  // namespace
 
-// variant bit 0 selects fewer warps with more chunks each (8 x 4 at K = 2048, 16 x 4 at
-// K = 4096); bit 2 issues only half the chunks before the wait.
 inline void
 pdl_gemv(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::ffi::TensorView out, int64_t pdl, int64_t variant) {
   using namespace host;
@@ -283,7 +392,6 @@ pdl_gemv(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::ffi::TensorView ou
   } else if (k == 1024) {
     launch_nb<8, 2>(o, use_pdl, half_early);
   } else if (k == 2048) {
-    // Measured after a non-triggering producer: 16 x 2 is 1-4% faster than 8 x 4 on 256-12352 columns.
     if (alt) {
       launch_nb<8, 4>(o, use_pdl, half_early);
     } else {
@@ -295,8 +403,17 @@ pdl_gemv(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::ffi::TensorView ou
     } else {
       launch_nb<32, 2>(o, use_pdl, half_early);
     }
+  } else if (k == 6144) {
+    // 16 warps * 3 stages * 2 chunks * 64 = 6144
+    launch_stream_nb<16, 3>(o, use_pdl);
+  } else if (k == 8192) {
+    // 16 warps * 4 stages * 2 chunks * 64 = 8192
+    launch_stream_nb<16, 4>(o, use_pdl);
+  } else if (k == 10240) {
+    // 16 warps * 5 stages * 2 chunks * 64 = 10240
+    launch_stream_nb<16, 5>(o, use_pdl);
   } else {
-    RuntimeCheck(false, "sm120_pdl_gemv: K must be 512, 1024, 2048 or 4096");
+    RuntimeCheck(false, "sm120_pdl_gemv: K must be 512, 1024, 2048, 4096, 6144, 8192 or 10240");
   }
 }
 

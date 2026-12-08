@@ -1408,7 +1408,21 @@ class DFlashDraftModel(nn.Module):
         ):
             projected = self._project_target_hidden_tp(target_hidden)
         else:
-            projected = self.fc(target_hidden)
+            if (
+                _is_cuda
+                and os.environ.get("SGLANG_DISABLE_DFLASH_SM120_OPTS", "0") != "1"
+            ):
+                from sglang.kernels.ops.gemm.sm120_pdl_gemv import (
+                    sm120_pdl_gemv,
+                    use_sm120_pdl_gemv,
+                )
+
+                if use_sm120_pdl_gemv(target_hidden, self.fc.weight):
+                    projected = sm120_pdl_gemv(target_hidden, self.fc.weight)
+                else:
+                    projected = self.fc(target_hidden)
+            else:
+                projected = self.fc(target_hidden)
         return self.hidden_norm(projected)
 
     def _resolve_fc_tp_columns(self) -> Optional[Tuple[int, int]]:

@@ -3914,11 +3914,16 @@ class KVCacheConfigurator:
                         + configurator._fixed_overhead_bytes
                         + self._dflash_draft_kv_ring_bytes()
                     )
-                    # Reserve 32 MiB cushion + fixed_state_bytes so KV tokens never shrink.
+                    # Reserve activation headroom for large chunked-prefill sizes
+                    # (>2048) plus a 64 MiB cushion so KV tokens never shrink and
+                    # large prefill chunks never OOM.
+                    chunk_sz = get_schedule().chunked_prefill_size or 2048
+                    extra_chunk_reserve_gb = max(0, chunk_sz - 2048) / 2048.0 * 0.40
                     reclaim_budget = (
                         total_rest_memory
                         - kv_needed_bytes / (1 << 30)
-                        - (32 / 1024)
+                        - (64 / 1024)
+                        - extra_chunk_reserve_gb
                         - (
                             fixed_state_bytes / (1 << 30)
                             if reserves_spec_state

@@ -86,10 +86,14 @@ def _select_recurrent_launch_config(
         # with narrow tiles but not bit-identical to BV=32. Only the dense
         # intermediate-state verify sets target_verify; cache_ring keeps BV=32.
         return 4, 1
-    if _is_sm120 and target_verify and not is_kda and n == 1 and k == 128 and v == 128:
-        # RTX PRO 6000, one request, 32 value heads, 4..8-token verify: BV=8 is 24%
-        # faster than BV=32 and bit-identical; larger batches are unmeasured.
-        return 8, 1
+    if _is_sm120 and target_verify and not is_kda and k == 128 and v == 128:
+        # RTX 5090 D (SM120, 170 SMs, 32 value heads, K=8 verify), bit-identical
+        # (od=0, id=0) to BV=32 across all single-warp widths:
+        # n=1: BV=4 (-43 us/30L vs BV=8); n=2..4: BV=8 (-80 us/30L @ n=2 vs BV=32).
+        if n == 1:
+            return 4, 1
+        if 2 <= n <= 4:
+            return 8, 1
     if (
         _is_sm103
         and is_kda

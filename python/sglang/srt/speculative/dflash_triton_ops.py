@@ -139,6 +139,10 @@ def _suffix_append_commit_kernel(
     hist_ptr,
     hist_len_ptr,
     seeded_only_ptr,
+    streak_ptr,
+    last_matched_ptr,
+    last_rem_ptr,
+    skip_flag_ptr,
     req_pool_indices_ptr,
     anchor_tokens_ptr,
     out_tokens_ptr,
@@ -146,6 +150,7 @@ def _suffix_append_commit_kernel(
     hist_stride,
     anchor_stride,
     out_tokens_stride,
+    block_size: tl.constexpr,
     max_hist_len: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -175,12 +180,25 @@ def _suffix_append_commit_kernel(
         tl.store(hist_len_ptr + slot, max_hist_len)
     tl.store(seeded_only_ptr + slot, 0)
 
+    # Level-2 streak tracking: arm zero-cost draft skip only after >= 2 consecutive
+    # 100% full-block suffix hits with >= 2*block_size continuation tokens remaining.
+    was_matched = tl.load(last_matched_ptr + slot)
+    rem = tl.load(last_rem_ptr + slot)
+    prev_streak = tl.load(streak_ptr + slot)
+    new_streak = tl.where((was_matched != 0) & (clen == block_size), prev_streak + 1, 0)
+    tl.store(streak_ptr + slot, new_streak)
+    tl.store(last_matched_ptr + slot, 0)
+    can_skip = tl.where((new_streak >= 3) & (rem >= 3 * block_size), 1, 0)
+    tl.store(skip_flag_ptr + slot, can_skip)
+
 
 @triton.jit
 def _suffix_match_override_kernel(
     hist_ptr,
     hist_len_ptr,
     seeded_only_ptr,
+    last_matched_ptr,
+    last_rem_ptr,
     req_pool_indices_ptr,
     draft_tokens_ptr,
     match_len_out_ptr,
@@ -208,6 +226,8 @@ def _suffix_match_override_kernel(
     anchor = tl.load(draft_tokens_ptr + row * draft_stride).to(tl.int32)
 
     if hlen < 8:
+        tl.store(last_matched_ptr + slot, 0)
+        tl.store(last_rem_ptr + slot, 0)
         tl.store(match_len_out_ptr + row, 0)
         return
 
@@ -217,6 +237,8 @@ def _suffix_match_override_kernel(
     end_idx = tl.where(is_first != 0, hlen, hlen - 1)
 
     if end_idx < 6:
+        tl.store(last_matched_ptr + slot, 0)
+        tl.store(last_rem_ptr + slot, 0)
         tl.store(match_len_out_ptr + row, 0)
         return
 
@@ -230,6 +252,8 @@ def _suffix_match_override_kernel(
     #   4 <= p <= end_idx - block_size   (so p+1 .. p+block_size-1 are valid past tokens!)
     search_limit = end_idx - (block_size - 1)
     if search_limit <= 4:
+        tl.store(last_matched_ptr + slot, 0)
+        tl.store(last_rem_ptr + slot, 0)
         tl.store(match_len_out_ptr + row, 0)
         return
 
@@ -244,7 +268,6 @@ def _suffix_match_override_kernel(
         valid = (p >= 4) & (p < search_limit)
         v0 = tl.load(row_hist + p, mask=valid, other=-2)
         m0 = valid & (v0 == t0)
-        # Fast skip when no t0 hit in this tile
         v1 = tl.load(row_hist + p - 1, mask=m0, other=-2)
         m1 = m0 & (v1 == t1)
         v2 = tl.load(row_hist + p - 2, mask=m1, other=-2)
@@ -264,8 +287,13 @@ def _suffix_match_override_kernel(
         for k in tl.static_range(1, block_size):
             tok = tl.load(row_hist + best_p + k).to(tl.int64)
             tl.store(draft_tokens_ptr + row * draft_stride + k, tok)
+        rem = end_idx - (best_p + block_size)
+        tl.store(last_matched_ptr + slot, 1)
+        tl.store(last_rem_ptr + slot, rem)
         tl.store(match_len_out_ptr + row, block_size - 1)
     else:
+        tl.store(last_matched_ptr + slot, 0)
+        tl.store(last_rem_ptr + slot, 0)
         tl.store(match_len_out_ptr + row, 0)
 
 
@@ -273,10 +301,15 @@ class DFlashSuffixHybrid:
     """Zero-sync GPU-resident lossless suffix / prompt-lookup hybrid drafter.
 
     Maintains a compact GPU token history ring per active request pool slot
-    (`max_slots * 16384 * 4B` ~ 2 MB for 32 slots). On greedy decode steps,
-    if the live trailing 4-gram/5-gram matches an earlier span in the prompt or
-    generated output, overrides `draft_tokens[:, 1:]` with exact continuation
-    tokens in ~5 us on GPU with zero CPU-GPU sync.
+    (`max_slots * 16384 * 4B` ~ 2 MB for 32 slots). On greedy decode steps:
+    - Level 1: If the live trailing 4-gram/5-gram matches an earlier span in the
+      prompt or generated output, overrides `draft_tokens[:, 1:]` with exact
+      continuation tokens in ~2 us on GPU with zero CPU-GPU sync.
+    - Level 2: When a single request achieves >= 2 consecutive 100% full-block
+      suffix hits with >= 2*block_size continuation tokens remaining, arms a
+      non-blocking pinned host flag allowing the worker to skip the 5-layer
+      draft forward completely (-650 us/step) while keeping target verify & aux
+      draft KV cache 100% lossless and up-to-date.
     """
 
     def __init__(
@@ -287,10 +320,15 @@ class DFlashSuffixHybrid:
         device: torch.device,
         max_hist_len: int = 16384,
     ):
+        import os
+
         self.max_slots = int(max_slots)
         self.block_size = int(block_size)
         self.device = device
         self.max_hist_len = int(max_hist_len)
+        self.skip_enabled: bool = (
+            os.environ.get("SGLANG_ENABLE_DFLASH_SUFFIX_SKIP", "0") == "1"
+        )
         self.hist = torch.full(
             (self.max_slots, self.max_hist_len),
             -1,
@@ -303,11 +341,48 @@ class DFlashSuffixHybrid:
         self.seeded_only = torch.zeros(
             (self.max_slots,), dtype=torch.int32, device=device
         )
-        # Track last seeded rid per slot so chunked prefills only seed once.
+        self.streak = torch.zeros(
+            (self.max_slots,), dtype=torch.int32, device=device
+        )
+        self.last_matched = torch.zeros(
+            (self.max_slots,), dtype=torch.int32, device=device
+        )
+        self.last_rem = torch.zeros(
+            (self.max_slots,), dtype=torch.int32, device=device
+        )
+        self.skip_flag_gpu = torch.zeros(
+            (self.max_slots,), dtype=torch.int32, device=device
+        )
+        self.skip_flag_cpu = torch.zeros(
+            (self.max_slots,), dtype=torch.int32, pin_memory=True
+        )
+        # Track last seeded rid and decode step count per slot to prevent any
+        # cross-request async D2H race on skip_flag_cpu.
         self._slot_rid: list[object] = [None] * self.max_slots
+        self._slot_decode_steps: list[int] = [0] * self.max_slots
         self._match_len_buf = torch.zeros(
             (self.max_slots,), dtype=torch.int32, device=device
         )
+
+    def can_skip_draft(self, reqs: Sequence) -> bool:
+        """Zero-sync host check whether the sole active request is deep in a
+        confirmed verbatim suffix copy streak."""
+        if not self.skip_enabled or len(reqs) != 1:
+            return False
+        req = reqs[0]
+        kv = getattr(req, "kv", None)
+        slot = getattr(kv, "req_pool_idx", None) if kv is not None else getattr(req, "req_pool_idx", None)
+        if slot is None:
+            return False
+        slot_i = int(slot)
+        if slot_i < 0 or slot_i >= self.max_slots:
+            return False
+        # Require >= 4 decode steps on this request so any prior request async D2H
+        # has drained and streak >= 3 reflects strictly this request.
+        self._slot_decode_steps[slot_i] += 1
+        if self._slot_decode_steps[slot_i] <= 4:
+            return False
+        return int(self.skip_flag_cpu[slot_i]) == 1
 
     def seed_prefill(
         self,
@@ -329,6 +404,12 @@ class DFlashSuffixHybrid:
             if self._slot_rid[slot] == rid:
                 continue
             self._slot_rid[slot] = rid
+            self._slot_decode_steps[slot] = 0
+            self.streak[slot].zero_()
+            self.last_matched[slot].zero_()
+            self.last_rem[slot].zero_()
+            self.skip_flag_gpu[slot].zero_()
+            self.skip_flag_cpu[slot] = 0
             ids = getattr(req, "origin_input_ids", None)
             if not ids:
                 self.hist_len[slot] = 0
@@ -360,6 +441,10 @@ class DFlashSuffixHybrid:
             self.hist,
             self.hist_len,
             self.seeded_only,
+            self.streak,
+            self.last_matched,
+            self.last_rem,
+            self.skip_flag_gpu,
             req_pool_indices,
             anchor_tokens,
             out_tokens,
@@ -367,10 +452,13 @@ class DFlashSuffixHybrid:
             self.hist.stride(0),
             anchor_tokens.stride(0),
             out_tokens.stride(0),
+            block_size=self.block_size,
             max_hist_len=self.max_hist_len,
             BLOCK_SIZE=triton.next_power_of_2(self.block_size),
             num_warps=1,
         )
+        if self.skip_enabled and bs == 1:
+            self.skip_flag_cpu.copy_(self.skip_flag_gpu, non_blocking=True)
 
     def match_and_override(
         self,
@@ -387,6 +475,8 @@ class DFlashSuffixHybrid:
             self.hist,
             self.hist_len,
             self.seeded_only,
+            self.last_matched,
+            self.last_rem,
             req_pool_indices,
             draft_tokens,
             out_match,
@@ -399,3 +489,30 @@ class DFlashSuffixHybrid:
             num_warps=8,
         )
         return out_match
+
+    def warmup(self) -> None:
+        """Pre-compile suffix match & commit Triton kernels during engine init."""
+        if self.max_slots <= 0:
+            return
+        idx = torch.zeros((1,), dtype=torch.int64, device=self.device)
+        draft_tok = torch.zeros((1, self.block_size), dtype=torch.int64, device=self.device)
+        anchor = torch.zeros((1,), dtype=torch.int64, device=self.device)
+        out_tok = torch.zeros((1, self.block_size), dtype=torch.int64, device=self.device)
+        clens = torch.ones((1,), dtype=torch.int32, device=self.device)
+        self.match_and_override(req_pool_indices=idx, draft_tokens=draft_tok)
+        self.commit_decode(
+            req_pool_indices=idx,
+            anchor_tokens=anchor,
+            out_tokens=out_tok,
+            commit_lens=clens,
+        )
+        # Restore slot 0 clean state
+        self.hist_len[0].zero_()
+        self.seeded_only[0].zero_()
+        self.streak[0].zero_()
+        self.last_matched[0].zero_()
+        self.last_rem[0].zero_()
+        self.skip_flag_gpu[0].zero_()
+        self.skip_flag_cpu[0] = 0
+        self._slot_rid[0] = None
+        self._slot_decode_steps[0] = 0

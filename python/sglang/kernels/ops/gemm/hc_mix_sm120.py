@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Deterministic SM120 gated hyper-connection mix (M = 1..16)."""
+"""Deterministic SM120 gated hyper-connection mix (M = 1..64)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ _STREAMS = 4
 _HIDDEN = 2048
 _WIDTH = _STREAMS * _HIDDEN
 _RANK = 256
-_MAX_ROWS = 16
+_MAX_ROWS = 64
 _ALIGNMENT = 32
 
 

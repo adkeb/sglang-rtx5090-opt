@@ -279,7 +279,7 @@ class GatedResidual(nn.Module):
         if not (
             self._sm120_boundary_ok
             and hyper_input.ndim == 2
-            and 1 <= hyper_input.shape[0] <= 16
+            and 1 <= hyper_input.shape[0] <= 64
             and not is_batch_invariant_mode_enabled()
         ):
             return None
@@ -351,7 +351,7 @@ class GatedResidual(nn.Module):
         if (
             self._sm120_mix_ok
             and hyper_input.ndim == 2
-            and hyper_input.shape[0] <= 16
+            and hyper_input.shape[0] <= 64
             and not is_batch_invariant_mode_enabled()
         ):
             from sglang.kernels.ops.gemm.hc_mix_sm120 import (

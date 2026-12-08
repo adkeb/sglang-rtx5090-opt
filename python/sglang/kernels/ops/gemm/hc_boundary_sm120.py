@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM120 fused gated hyper-connection layer boundary (M = 1..16 rows)."""
+"""SM120 fused gated hyper-connection layer boundary (M = 1..64 rows, inline Split-K 520 CTAs)."""
 
 from __future__ import annotations
 
@@ -16,12 +16,30 @@ _STREAMS = 4
 _HIDDEN = 2048
 _WIDTH = _STREAMS * _HIDDEN
 _RANK = 256
-_MAX_ROWS = 16
+_PARTIAL_COLS = _RANK + _STREAMS
+_DOWN_SPLIT_K = 8
+_NUM_COUNTERS = _RANK // 4 + 1  # 65
+_MAX_ROWS = 64
+
+_COUNTERS_CACHE: dict[int, torch.Tensor] = {}
+
+
+def _get_counters(device: torch.device) -> torch.Tensor:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    buf = _COUNTERS_CACHE.get(idx)
+    if buf is None:
+        # Must not cache a graph-private allocation created inside CUDA graph capture;
+        # normal path allocates once during warmup and self-resets to 0 every launch.
+        if torch.cuda.is_current_stream_capturing():
+            return torch.zeros((_NUM_COUNTERS,), dtype=torch.int32, device=device)
+        buf = torch.zeros((_NUM_COUNTERS,), dtype=torch.int32, device=device)
+        _COUNTERS_CACHE[idx] = buf
+    return buf
 
 
 @cache_once
 def _module() -> Module:
-    return load_jit(
+    mod = load_jit(
         "hc_boundary_sm120",
         cuda_files=["gemm/hc_boundary_sm120.cuh"],
         cuda_wrappers=[
@@ -29,6 +47,9 @@ def _module() -> Module:
             ("hc_boundary_apply", "sglang::hc_boundary_sm120::hc_boundary_apply"),
         ],
     )
+    if torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
+        _get_counters(torch.device("cuda", torch.cuda.current_device()))
+    return mod
 
 
 def hc_boundary_sm120(
@@ -41,15 +62,15 @@ def hc_boundary_sm120(
     combine: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     x_out: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """Return (mixed [M, 2048], hyper_input [M, 8192], normed, gate [M, 4] fp32).
-
-    With ``combine = (block_output, gate_prev)``, ``x`` is the previous
-    residual and the combined hyper input is written to ``x_out``.
-    """
+    """Return (mixed [M, 2048], hyper_input [M, 8192], normed, gate [M, 4] fp32)."""
     rows = x.shape[0]
     normed = torch.empty_like(x)
     mixed = x.new_empty((rows, _HIDDEN))
     t = x.new_empty((rows, _RANK))
+    partials = torch.empty(
+        (_DOWN_SPLIT_K, rows, _PARTIAL_COLS), dtype=torch.float32, device=x.device
+    )
+    counters = _get_counters(x.device)
     gate = (
         torch.empty((rows, _STREAMS), dtype=torch.float32, device=x.device)
         if inject is not None
@@ -72,6 +93,8 @@ def hc_boundary_sm120(
         inject if inject is not None else down,
         normed,
         t,
+        partials,
+        counters,
         gate if gate is not None else normed,
         mixed,
         float(eps),
