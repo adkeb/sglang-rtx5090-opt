@@ -657,7 +657,7 @@ def _wide_match_override_k8_kernel(
 class WideContextCopyEngine:
     """GPU-resident lossless Wide ContextCopy (`K=16/32/64/128`) & Zero-Draft-Skip.
 
-    Drop-in replacement for Wave-3 ``DFlashSuffixHybrid`` inside ``DFlashWorkerV2``.
+    GPU-resident wide suffix / context-copy engine inside ``DFlashWorkerV2``.
     """
 
     def __init__(

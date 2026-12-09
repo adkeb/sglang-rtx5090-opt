@@ -1691,6 +1691,7 @@ async def run_suite(
                     flush=True,
                 )
 
+            saved_fresh_golden = False
             if args.save_golden or not golden_path.exists():
                 golden_to_save = dict(golden_data) if (args.update_missing_golden and golden_data) else {}
                 for k, v in parity_outputs.items():
@@ -1705,7 +1706,7 @@ async def run_suite(
                 golden_path.write_text(json.dumps(golden_to_save, ensure_ascii=False, indent=2))
                 print(f"[bench_gate] Saved golden parity outputs to {golden_path}", flush=True)
                 if not args.update_missing_golden:
-                    exact_matches = len(parity_cases)
+                    saved_fresh_golden = True
             elif args.update_missing_golden and golden_data is not None:
                 updated = False
                 golden_to_save = dict(golden_data)
@@ -1722,16 +1723,21 @@ async def run_suite(
                     golden_path.write_text(json.dumps(golden_to_save, ensure_ascii=False, indent=2))
                     print(f"[bench_gate] Updated missing golden keys in {golden_path}", flush=True)
 
+            if not structural_all_pass:
+                gate_status = "FAIL"
+            elif saved_fresh_golden:
+                gate_status = "SAVED_GOLDEN"
+            elif exact_matches == len(parity_cases):
+                gate_status = "PASS_EXACT"
+            else:
+                gate_status = "PASS_STRUCT_WITH_DIFF"
+
             results["parity"] = {
                 "structural_all_pass": structural_all_pass,
                 "exact_matches": exact_matches,
                 "total_cases": len(parity_cases),
                 "golden_file": golden_path.name,
-                "gate_status": (
-                    "FAIL"
-                    if not structural_all_pass
-                    else ("PASS_EXACT" if exact_matches == len(parity_cases) else "PASS_STRUCT_WITH_DIFF")
-                ),
+                "gate_status": gate_status,
                 "cases": {
                     k: {kk: vv for kk, vv in v.items() if kk not in ("content", "reasoning_content")}
                     for k, v in parity_outputs.items()

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 100% Lossless RTX 5090 D (32 GB, SM120) SGLang recipe for Qwen4-35B-A3B-NVFP4 + DFlash2
-# Preserves untouched BF16 dense projections + multimodal weights with Wide ContextCopy (K=32/64/96)
+# RTX 5090 D (32 GB, SM120) SGLang recipe for Qwen4-35B-A3B-NVFP4 + DFlash2
+# Untouched BF16 dense & multimodal weights + FP4 QSA KV + Wide ContextCopy (K=32/64/96)
 set -euo pipefail
 
 SGLANG_ROOT="${SGLANG_ROOT:-${HOME}/sglang}"
@@ -16,6 +16,7 @@ export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 export SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK="${SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK:-1}"
 export SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS="${SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS:-4,8}"
 export SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_BS="${SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_BS:-2}"
+export SGLANG_DFLASH_WIDE_VERIFY_WIDTHS="${SGLANG_DFLASH_WIDE_VERIFY_WIDTHS:-32,64,96}"
 
 PYTHON_BIN="${PYTHON_BIN:-${SGLANG_ROOT}/.venv/bin/python}"
 MODEL_PATH="${MODEL_PATH:-${SGLANG_ROOT}/models/Qwen4-35B-A3B-NVFP4}"
